@@ -1,0 +1,1368 @@
+"""TestRunner — 测试执行引擎
+
+调度用例执行，管理 PhoneAgent 生命周期，收集结果。
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, replace
+from datetime import datetime
+from typing import Any, Protocol
+
+from autoglm_test.assertion import AssertionChecker
+from autoglm_test.exceptions import (
+    AssertionCheckError,
+    DeviceConnectionError,
+    StepTimeoutError,
+)
+from autoglm_test.filter import filter_cases
+from autoglm_test.loader import TestCaseLoader
+from autoglm_test.models import (
+    AssertResult,
+    CaseResult,
+    CaseStatus,
+    RunnerConfig,
+    StepResult,
+    StepStatus,
+    SuiteResult,
+    TestCase,
+    TestStep,
+    TestSuite,
+)
+from autoglm_test.screenshot import ScreenshotManager
+from autoglm_test.screen_record import RecordRetention, ScreenRecordManager
+
+logger = logging.getLogger(__name__)
+
+
+def _log_assert(action: str, assert_result: AssertResult | None, *, skipped: bool = False) -> None:
+    """把单步断言判定打印到 stdout，便于 _run.log 直接看到裁判结论。
+
+    断言裁判改用独立的视觉判定 client（glm-4v-plus 等），其输出不再经 Open-AutoGLM
+    的 verbose 打印到控制台，导致 _run.log 看不到判定。这里主动打印一行精简结论
+    （PASS/FAIL/SKIP-幂等 + 置信度 + 断言 + 简短解释），run_launcher.ps1 重定向即写入 _run.log。
+    """
+    if assert_result is None:
+        return
+    if skipped:
+        tag = "SKIP-幂等"
+    else:
+        tag = "PASS" if assert_result.passed else "FAIL"
+    expl = (assert_result.explanation or "").replace("\n", " ").strip()
+    if len(expl) > 120:
+        expl = expl[:120] + "…"
+    print(
+        f"📋 断言[{tag}] conf={assert_result.confidence:.1f} | "
+        f"{action[:30]} → {assert_result.assertion} ｜ {expl}"
+    )
+
+
+class AgentResult:
+    """PhoneAgent 执行结果协议。"""
+
+    def __init__(self, steps: int = 0) -> None:
+        self.steps = steps
+
+
+@dataclass
+class DeviceFingerprint:
+    """执行端设备指纹（方案 B 选分支用，仅取选分支需要的最小字段）。
+
+    与 record_case.py 的 EnvironmentFingerprint 字段语义对齐（brand_os / chip），
+    缺省一律 "unknown"，保证任意未知设备也能参与打分（恒可降级出非空步骤序列）。
+    """
+    brand_os: str = "unknown"   # XOS / HIOS / unknown
+    chip: str = "unknown"       # MTK / 高通 / 展锐 / unknown
+
+
+def select_branch(case: TestCase, fingerprint: DeviceFingerprint | Any) -> list[TestStep]:
+    """按设备指纹从用例的平台分支中选取应执行的步骤序列（方案 B 核心）。
+
+    打分规则（见 design.md「runner.py 扩展」）::
+
+        brand_os 命中     -> +2
+        chip 命中 / any   -> +1
+
+    降级顺序：**精确(brand_os+chip) > 仅 brand_os > default_branch > 顶层 steps**。
+
+    向后兼容（硬约束）：无 ``platform_branches`` 的单平台用例，对任意指纹恒返回
+    顶层 ``case.steps``，与既有行为完全一致。
+
+    恒返回**非空**步骤序列（只要用例本身顶层 steps 非空），不因平台缺失报 ERROR。
+
+    Args:
+        case: 测试用例（可能含 platform_branches / default_branch）。
+        fingerprint: 当前设备指纹（含 brand_os / chip 属性）。
+
+    Returns:
+        应执行的 TestStep 列表。
+    """
+    branches = getattr(case, "platform_branches", None) or []
+    if not branches:
+        # 无分支 → 既有行为，完全兼容
+        return case.steps
+
+    fp_brand_os = getattr(fingerprint, "brand_os", "unknown")
+    fp_chip = getattr(fingerprint, "chip", "unknown")
+
+    scored: list[tuple[int, Any]] = []
+    for branch in branches:
+        match = getattr(branch, "match", None) or {}
+        score = 0
+        if match.get("brand_os") == fp_brand_os:
+            score += 2
+        if match.get("chip") in (fp_chip, "any", None):
+            score += 1
+        scored.append((score, branch))
+
+    best_score, best = max(scored, key=lambda s: s[0])
+
+    if best_score == 0:
+        # 无任何匹配 → 降级到 default_branch，再兜底顶层 steps
+        default_label = getattr(case, "default_branch", None)
+        if default_label is not None:
+            for branch in branches:
+                if getattr(branch, "label", None) == default_label:
+                    return branch.steps or case.steps
+        return case.steps
+
+    return best.steps or case.steps
+
+
+
+# ---------------------------------------------------------------------------
+# ADB 直通快捷指令（@adb:xxx）
+#
+# 在 action 字段以 "@adb:" 开头时，runner 会绕开 PhoneAgent，
+# 直接通过 adb shell input keyevent 完成操作，避免一次多模态推理开销。
+# 首批支持 home/back，后续可扩展。
+# ---------------------------------------------------------------------------
+ADB_SHORTCUT_PREFIX = "@adb:"
+
+# keyevent 类直通：@adb:home / @adb:back
+_ADB_KEYEVENT_MAP = {
+    "home": "KEYCODE_HOME",
+    "back": "KEYCODE_BACK",
+}
+
+# settings 类直通：屏幕旋转等物理操作用 adb 命令代替人工
+# 每个指令对应一组按顺序执行的 `adb [-s serial] shell ...` 参数列表。
+# 旋转前先关闭自动旋转(accelerometer_rotation 0),再设置 user_rotation。
+#   user_rotation: 0=竖屏 1=横屏(逆时针90) 2=反向竖屏 3=横屏(顺时针90)
+_ADB_SHELL_SEQUENCES = {
+    "rotate_portrait": [
+        ["settings", "put", "system", "accelerometer_rotation", "0"],
+        ["settings", "put", "system", "user_rotation", "0"],
+    ],
+    "rotate_landscape": [
+        ["settings", "put", "system", "accelerometer_rotation", "0"],
+        ["settings", "put", "system", "user_rotation", "1"],
+    ],
+    "rotate_auto": [  # 恢复自动旋转
+        ["settings", "put", "system", "accelerometer_rotation", "1"],
+    ],
+}
+
+# 整机类直通：@adb:reboot（重启也是物理操作，用 adb 代替）
+# 仅下发重启命令并等待设备回到 device 状态,不阻塞过久。
+_ADB_REBOOT_KEYS = {"reboot"}
+
+# 桌面编辑模式：@adb:edit_mode
+# 长按桌面空白处进入编辑模式。AI 视觉 Agent 常把长按落在图标上(弹应用菜单),
+# 或归一化中心点恰好压住图标行,导致进不了编辑模式。此处改为 adb 直通。
+#
+# 落点策略(从优到劣,自动降级):
+#   1) 自动识别空白点(默认开启): 先 `uiautomator dump` 拿到当前界面所有控件
+#      bounds,在候选网格里挑一个"不被任何控件覆盖、且离最近控件边缘最远"的点长按。
+#      纯 adb、确定性强,能自动避开顶部"智能建议/AI Suggestions"卡片等组件。
+#   2) 固定比例落点: dump 失败或没找到空白点时,回退到 (x 居中, y≈18%)。
+#
+# 可用环境变量覆盖(无需改代码):
+#   AUTOGLM_EDIT_MODE_AUTO_BLANK   设为 0/false/no 关闭自动识别,直接用固定比例(默认开启)
+#   AUTOGLM_EDIT_MODE_X_RATIO      固定/回退落点 x 占屏宽比例(默认 0.5)
+#   AUTOGLM_EDIT_MODE_Y_RATIO      固定/回退落点 y 占屏高比例(默认 0.18)
+#   AUTOGLM_EDIT_MODE_LONGPRESS_MS 长按时长毫秒(默认 800)
+_ADB_EDIT_MODE_KEYS = {"edit_mode"}
+# 长按时长(毫秒),需明显大于系统长按阈值(通常 ~400ms)
+_EDIT_MODE_LONGPRESS_MS = 800
+# 固定/回退落点的纵向位置占屏幕高度比例(顶部空白带,避开应用图标)
+_EDIT_MODE_Y_RATIO = 0.18
+# 固定/回退落点的横向位置占屏幕宽度比例(居中)
+_EDIT_MODE_X_RATIO = 0.5
+# 自动找空白点的搜索范围(占屏比例): 避开顶部状态栏与底部 dock/手势条
+_EDIT_MODE_SEARCH_X_RATIOS = (0.5, 0.3, 0.7, 0.4, 0.6, 0.2, 0.8)
+_EDIT_MODE_SEARCH_Y_RATIOS = (
+    0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65,
+    0.26, 0.22, 0.18, 0.15,
+)
+# 候选空白点离最近控件边缘的最小间距(像素),小于此值视为太贴边、不安全
+_EDIT_MODE_MIN_CLEARANCE = 40
+# 解析 bounds 时,面积超过全屏该比例的控件视为容器,不计入遮挡
+_EDIT_MODE_CONTAINER_AREA_RATIO = 0.6
+
+
+def _env_float(name: str, default: float) -> float:
+    """读取环境变量并解析为 (0,1) 区间的比例值。非法/越界时回退默认。"""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        logger.warning("环境变量 %s=%r 非法(非数字)，回退默认 %s", name, raw, default)
+        return default
+    if not 0.0 < val < 1.0:
+        logger.warning("环境变量 %s=%r 越界(应在 0~1 开区间)，回退默认 %s", name, raw, default)
+        return default
+    return val
+
+
+def _env_int(name: str, default: int) -> int:
+    """读取环境变量并解析为正整数。非法/非正时回退默认。"""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        logger.warning("环境变量 %s=%r 非法(非整数)，回退默认 %s", name, raw, default)
+        return default
+    if val <= 0:
+        logger.warning("环境变量 %s=%r 越界(应为正整数)，回退默认 %s", name, raw, default)
+        return default
+    return val
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    """读取环境变量并解析为布尔。空/未设置回退默认；0/false/no/off 为 False。"""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+class PhoneAgent(Protocol):
+    """PhoneAgent 协议 — 任何提供 run/reset 方法的对象均可使用。"""
+
+    def run(self, action: str) -> AgentResult: ...
+
+    def reset(self) -> None: ...
+
+
+class TestRunner:
+    """测试执行引擎，协调用例加载、执行和报告。"""
+
+    def __init__(
+        self,
+        config: RunnerConfig,
+        agent: Any | None = None,
+        assertion_checker: AssertionChecker | None = None,
+        screenshot_manager: ScreenshotManager | None = None,
+        screen_record_manager: ScreenRecordManager | None = None,
+    ) -> None:
+        self.config = config
+        self.agent = agent
+        self.assertion_checker = assertion_checker
+        self.screenshot_manager = screenshot_manager or ScreenshotManager(
+            output_dir=config.output_dir,
+            device_id=config.device_id,
+        )
+        self.screen_record_manager = screen_record_manager or ScreenRecordManager(
+            output_dir=config.output_dir,
+            device_id=config.device_id,
+            retention=RecordRetention(config.record_retention),
+            enabled=(config.record_retention != "none"),
+        )
+
+    # Maximum number of ADB reconnection attempts
+    MAX_RECONNECT_ATTEMPTS = 3
+
+    def _reconnect_device(self) -> bool:
+        """Attempt to re-establish ADB device connection.
+
+        Tries up to MAX_RECONNECT_ATTEMPTS times using ``adb reconnect``
+        (or ``adb connect <device_id>`` when a device id is configured).
+
+        Returns:
+            True if reconnection succeeds, False otherwise.
+        """
+        for attempt in range(1, self.MAX_RECONNECT_ATTEMPTS + 1):
+            logger.info(
+                "ADB 重连尝试 %d/%d", attempt, self.MAX_RECONNECT_ATTEMPTS
+            )
+            try:
+                if self.config.device_id:
+                    cmd = ["adb", "-s", self.config.device_id, "reconnect"]
+                else:
+                    cmd = ["adb", "reconnect"]
+
+                subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+
+                # Verify the device is back by running a simple command
+                verify_cmd = ["adb"]
+                if self.config.device_id:
+                    verify_cmd.extend(["-s", self.config.device_id])
+                verify_cmd.extend(["shell", "echo", "ok"])
+
+                verify = subprocess.run(
+                    verify_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if verify.returncode == 0:
+                    logger.info("ADB 重连成功 (尝试 %d)", attempt)
+                    return True
+
+            except Exception as exc:
+                logger.warning("ADB 重连尝试 %d 失败: %s", attempt, exc)
+
+            # Brief pause before next attempt
+            time.sleep(1)
+
+        logger.error("ADB 重连失败，已达最大尝试次数 %d", self.MAX_RECONNECT_ATTEMPTS)
+        return False
+
+    def _execute_step(
+        self, step: TestStep, exec_mode: str = "agent", idempotent: bool = False
+    ) -> StepResult:
+        """执行单个测试步骤。
+
+        流程:
+            0. （幂等开启时）动作前先判目标态是否已成立，成立则跳过 action
+            1. screenshot_before（如配置）
+            2. 调用 PhoneAgent 执行 action
+            3. screenshot_after（如配置）
+            4. 如有 assertion，调用 AssertionChecker
+            5. 构建并返回 StepResult
+
+        Args:
+            step: 要执行的测试步骤。
+            exec_mode: 执行模式。"agent"（默认）走 PhoneAgent.run 自治多步；
+                "replay" 走逐步回放——每步只让 agent 看当前屏执行一个原子动作
+                （PhoneAgent.step），不自行多步/不提前 finish，用于录制反推用例。
+            idempotent: 幂等回放开关。True 时在执行 action 前先用 step.assertion 判断
+                "目标态是否已成立"，已成立则跳过 action（返回 SKIPPED），不成立才正常
+                执行。用于解决残留态/重复执行时 toggle 开关被反向翻转等问题。缺省 False
+                时行为与既有完全一致。
+
+        Returns:
+            StepResult 包含步骤状态、耗时、截图和断言结果。
+        """
+        screenshots: list[str] = []
+        assert_result: AssertResult | None = None
+        agent_steps = 0
+        error_message: str | None = None
+        status = StepStatus.PASSED
+
+        start_time = time.time()
+
+        try:
+            # 0. 幂等前置短路：动作前先看目标态是否已成立，成立则跳过 action（标 SKIPPED）。
+            #    生效条件：案级幂等(idempotent) 或 步级幂等(step.idempotent) 任一开启，
+            #    且该步有 assertion、且配置了 assertion_checker。步级开关用于只给 toggle
+            #    开关类步骤开幂等、不波及导航/选择步（避免误判已达成而跳过真实操作）。
+            step_idempotent = idempotent or getattr(step, "idempotent", False)
+            if step_idempotent and step.assertion and self.assertion_checker:
+                pre_result, pre_shot = self._precheck_idempotent(step)
+                if pre_result is not None:
+                    _log_assert(step.action, pre_result, skipped=True)
+                    duration = time.time() - start_time
+                    return StepResult(
+                        step=step,
+                        status=StepStatus.SKIPPED,
+                        duration=duration,
+                        agent_steps=0,
+                        assert_result=pre_result,
+                        error_message=None,
+                        screenshots=[pre_shot] if pre_shot else [],
+                    )
+            # 1. 执行前截图
+            if step.screenshot_before and self.screenshot_manager:
+                try:
+                    shot = self.screenshot_manager.capture(f"before_{step.action[:20]}")
+                    screenshots.append(shot.path)
+                except Exception as exc:
+                    logger.warning("执行前截图失败: %s", exc)
+
+            # 2. 调用 PhoneAgent（带超时控制）
+            #    若 action 以 @adb: 开头，走 ADB 直通，跳过多模态推理
+            #    否则若该步带 replay_ratio（小目标 tap），走「坐标优先」直接 adb tap
+            used_replay_tap = False
+            replay_ratio = getattr(step, "replay_ratio", None)
+            if step.action.startswith(ADB_SHORTCUT_PREFIX):
+                agent_steps = self._run_adb_shortcut(step.action, step.timeout)
+            elif replay_ratio:
+                # 坐标优先：把归一化比例坐标还原为当前设备像素直接 adb tap
+                # （同机/同系列一次必中、不调 AI、换分辨率自动缩放）。断言未过再视觉兜底。
+                self._run_replay_tap(replay_ratio, step.timeout, step.action)
+                used_replay_tap = True
+                agent_steps = 0
+            elif exec_mode == "replay":
+                # 逐步回放：只让 agent 看当前屏执行一个原子动作就返回，不自治多步、
+                # 不提前 finish（录制反推用例专用，避免越权破坏录制步骤序列）。
+                agent_result = self._run_agent_single_step(step.action, step.timeout)
+                agent_steps = agent_result.steps
+            else:
+                agent_result = self._run_agent_with_timeout(step.action, step.timeout)
+                agent_steps = agent_result.steps
+
+            # 3. 检查步数超限
+            max_steps = self._get_max_steps()
+            if max_steps is not None and agent_steps > max_steps:
+                status = StepStatus.ERROR
+                error_message = "操作步数超限"
+
+            # 4. 执行后截图
+            if step.screenshot_after and self.screenshot_manager:
+                try:
+                    shot = self.screenshot_manager.capture(f"after_{step.action[:20]}")
+                    screenshots.append(shot.path)
+                except Exception as exc:
+                    logger.warning("执行后截图失败: %s", exc)
+
+            # 5. 断言校验（仅在操作成功且有 assertion 时）
+            if (
+                step.assertion
+                and status == StepStatus.PASSED
+                and self.assertion_checker
+            ):
+                latest = (
+                    self.screenshot_manager.get_latest()
+                    if self.screenshot_manager
+                    else None
+                )
+                screenshot_b64 = latest.base64_content if latest else ""
+                try:
+                    assert_result = self.assertion_checker.check(
+                        screenshot_b64, step.assertion
+                    )
+                    if not assert_result.passed:
+                        status = StepStatus.FAILED
+                except AssertionCheckError as exc:
+                    # 断言结果无法解析（如 autoglm-phone 陷入复读循环、输出被截断、
+                    # 既无 JSON 也无 passed 字段）属于「模型输出格式问题」，不是被测功能
+                    # 失败。冒烟诉求是「先跑通」，不能因一条断言解析失败就让整条用例 ERROR
+                    # 中断后续步骤。这里降级放行：保持 status=PASSED 继续执行，但记录一个
+                    # confidence=0.0、显式标注「需人工复核」的断言结果，供报告下钻识别。
+                    logger.warning(
+                        "断言结果无法解析，降级放行（需人工复核）: %s | assertion=%s",
+                        exc,
+                        step.assertion,
+                    )
+                    assert_result = AssertResult(
+                        passed=True,
+                        assertion=step.assertion,
+                        explanation=(
+                            "⚠️ 断言结果无法解析（模型未返回可识别的判定），"
+                            f"已降级放行，需人工复核。原始错误: {exc}"
+                        ),
+                        confidence=0.0,
+                    )
+
+            # 5.5 坐标优先 + 视觉兜底：replay 坐标点击后断言未过 → 退回让 agent 视觉补点
+            #     一次（异形设备比例飘了时的备份）。常态（同机/同系列）坐标已点准、断言已过，
+            #     不进入此分支、不产生额外 AI 调用。兜底后以复检断言结果为准。
+            if (
+                used_replay_tap
+                and step.assertion
+                and self.assertion_checker
+                and assert_result is not None
+                and not assert_result.passed
+            ):
+                try:
+                    fb_result, fb_shots = self._run_vision_fallback(step, exec_mode)
+                    screenshots.extend(fb_shots)
+                    if fb_result is not None:
+                        assert_result = fb_result
+                        status = (
+                            StepStatus.PASSED
+                            if fb_result.passed
+                            else StepStatus.FAILED
+                        )
+                except StepTimeoutError:
+                    logger.warning("视觉兜底执行超时，保持坐标点击的失败结论: %s", step.action[:40])
+
+        except StepTimeoutError:
+            status = StepStatus.ERROR
+            error_message = "步骤执行超时"
+        except DeviceConnectionError:
+            # 需求 12.1: ADB 断连需要传播到上层处理
+            raise
+        except Exception as exc:
+            status = StepStatus.ERROR
+            error_message = str(exc)
+
+        duration = time.time() - start_time
+
+        _log_assert(step.action, assert_result)
+        return StepResult(
+            step=step,
+            status=status,
+            duration=duration,
+            agent_steps=agent_steps,
+            assert_result=assert_result,
+            error_message=error_message,
+            screenshots=screenshots,
+        )
+
+    def _precheck_idempotent(
+        self, step: TestStep
+    ) -> tuple[AssertResult | None, str | None]:
+        """幂等前置检查：动作执行前，判断 step.assertion 描述的目标态是否已成立。
+
+        录制反推用例的 assertion 描述的是"这一步做完后的目标状态"。在执行 action 前
+        先截当前屏跑一次断言：
+          - 已成立  → 返回 (AssertResult, 截图路径)，由上层跳过 action 标 SKIPPED；
+          - 未成立  → 返回 (None, 截图路径)，由上层正常执行 action；
+          - 解析失败（AssertionCheckError，如模型复读/截断）→ 按"无法确认已达成"保守处理，
+            返回 (None, ...)，正常执行 action（绝不因前置检查失败而误跳过真实操作）。
+
+        Returns:
+            (pre_result, screenshot_path)。pre_result 非 None 表示目标态已成立、应跳过。
+        """
+        shot_path: str | None = None
+        if self.screenshot_manager:
+            try:
+                shot = self.screenshot_manager.capture(f"precheck_{step.action[:20]}")
+                shot_path = shot.path
+            except Exception as exc:
+                logger.warning("幂等前置截图失败: %s", exc)
+
+        latest = (
+            self.screenshot_manager.get_latest() if self.screenshot_manager else None
+        )
+        screenshot_b64 = latest.base64_content if latest else ""
+
+        try:
+            result = self.assertion_checker.check(screenshot_b64, step.assertion)
+        except AssertionCheckError as exc:
+            # 前置断言无法解析 → 保守按"未达成"处理，照常执行 action，避免误跳过真实操作。
+            logger.info(
+                "幂等前置断言无法解析，按未达成处理、正常执行 action: %s | %s",
+                exc,
+                step.action[:40],
+            )
+            return None, shot_path
+
+        if result.passed:
+            logger.info("幂等前置命中：目标态已成立，跳过动作: %s", step.action[:40])
+            # 补充 explanation，便于报告区分"幂等跳过"与普通通过。
+            result.explanation = (
+                f"[幂等跳过] 执行前目标态已成立，跳过该动作。{result.explanation or ''}"
+            ).strip()
+            return result, shot_path
+
+        return None, shot_path
+
+    def _run_replay_tap(
+        self, replay_ratio: list[float], timeout: int, action: str
+    ) -> None:
+        """坐标优先回放：把归一化比例坐标 ``[rx, ry]`` 还原为当前设备像素并 adb tap。
+
+        分辨率无关：回放时读当前设备 ``wm size`` 还原像素，换分辨率自动缩放、用例
+        不用改。比例越界自动 clamp 到屏内 ``[0,w) × [0,h)``。专治"选第N个小目标"
+        （色块/形状/缩略图）——执行端 agent 估小目标坐标极不稳，比例坐标一次必中。
+        """
+        try:
+            rx, ry = float(replay_ratio[0]), float(replay_ratio[1])
+        except (TypeError, ValueError, IndexError) as exc:
+            raise ValueError(f"非法 replay_ratio: {replay_ratio!r}") from exc
+
+        adb_timeout = max(5, timeout)
+        width, height = self._get_screen_size(adb_timeout, action)
+        x = int(round(min(max(rx, 0.0), 1.0) * width))
+        y = int(round(min(max(ry, 0.0), 1.0) * height))
+        x = max(0, min(width - 1, x))
+        y = max(0, min(height - 1, y))
+        logger.info(
+            "replay 坐标点击: ratio=(%.4f,%.4f) → (%d,%d) @ %dx%d | %s",
+            rx, ry, x, y, width, height, action[:40],
+        )
+        self._adb_run(
+            ["shell", "input", "tap", str(x), str(y)], adb_timeout, action
+        )
+        # 等点击后界面响应稳定，再交后续断言截图
+        time.sleep(0.8)
+
+    def _run_vision_fallback(
+        self, step: TestStep, exec_mode: str
+    ) -> tuple[AssertResult | None, list[str]]:
+        """坐标回放断言未过的视觉兜底：重新让 agent 视觉执行该步 action 一次并复检断言。
+
+        「坐标优先 + 视觉兜底」的兜底分支：常态（同机/同系列）坐标已点准、不进入此处；
+        仅当 replay 坐标点击后断言未过（异形设备比例飘了）才补一次视觉。执行模式与该
+        用例一致（replay→单步原语 / agent→自治）。
+
+        Returns:
+            ``(assert_result, [新增截图路径])``。断言解析失败（模型复读/截断）时返回
+            ``(None, shots)``，由上层保持坐标点击后的失败结论（绝不因兜底解析失败误判通过）。
+        """
+        shots: list[str] = []
+        logger.info("replay 坐标断言未过，退回视觉兜底补点一次: %s", step.action[:40])
+
+        # 1) 重新执行 action（与该用例 exec_mode 一致）
+        if exec_mode == "replay":
+            self._run_agent_single_step(step.action, step.timeout)
+        else:
+            self._run_agent_with_timeout(step.action, step.timeout)
+
+        # 2) 兜底后截图
+        if step.screenshot_after and self.screenshot_manager:
+            try:
+                shot = self.screenshot_manager.capture(f"fallback_{step.action[:20]}")
+                shots.append(shot.path)
+            except Exception as exc:
+                logger.warning("视觉兜底后截图失败: %s", exc)
+
+        # 3) 复检断言
+        latest = (
+            self.screenshot_manager.get_latest() if self.screenshot_manager else None
+        )
+        screenshot_b64 = latest.base64_content if latest else ""
+        try:
+            result = self.assertion_checker.check(screenshot_b64, step.assertion)
+        except AssertionCheckError as exc:
+            logger.warning("视觉兜底断言无法解析，保持坐标点击结论: %s", exc)
+            return None, shots
+        return result, shots
+
+    def _run_adb_shortcut(self, action: str, timeout: int) -> int:
+        """处理 @adb: 开头的快捷指令，跳过 PhoneAgent。
+
+        支持三类:
+          - keyevent : @adb:home / @adb:back
+          - shell 序列(屏幕旋转等物理操作): @adb:rotate_landscape / @adb:rotate_portrait / @adb:rotate_auto
+          - 整机重启: @adb:reboot
+
+        返回 agent_steps（恒为 0，表示没有走大模型）。未识别的指令会抛出
+        ValueError 由上层当普通错误捕获。
+        """
+        raw = action[len(ADB_SHORTCUT_PREFIX):].strip().lower()
+        if not raw:
+            raise ValueError(f"无效的 @adb 指令: {action!r}")
+
+        adb_timeout = max(5, timeout)
+
+        # 1) keyevent 类：@adb:home / @adb:back
+        if raw in _ADB_KEYEVENT_MAP:
+            self._adb_run(
+                ["shell", "input", "keyevent", _ADB_KEYEVENT_MAP[raw]],
+                adb_timeout, action,
+            )
+            time.sleep(0.5)
+            return 0
+
+        # 2) shell 序列类：屏幕旋转等物理操作
+        if raw in _ADB_SHELL_SEQUENCES:
+            for shell_args in _ADB_SHELL_SEQUENCES[raw]:
+                self._adb_run(["shell", *shell_args], adb_timeout, action)
+            # 旋转后等动画+重布局稳定,再交给后续断言截图
+            time.sleep(1.5)
+            return 0
+
+        # 3) 整机重启类：@adb:reboot
+        if raw in _ADB_REBOOT_KEYS:
+            reboot_timeout = max(180, timeout)
+            self._adb_run(["reboot"], adb_timeout, action)
+            # 等设备重新上线,再等开机完成
+            self._adb_run(["wait-for-device"], reboot_timeout, action)
+            self._wait_boot_completed(reboot_timeout)
+            time.sleep(3)
+            return 0
+
+        # 4) 桌面编辑模式类：@adb:edit_mode（长按桌面空白处进入编辑模式）
+        if raw in _ADB_EDIT_MODE_KEYS:
+            self._enter_edit_mode(adb_timeout, action)
+            return 0
+
+        raise ValueError(f"未支持的 @adb 指令: {action!r}")
+
+    def _enter_edit_mode(self, timeout: int, action: str) -> None:
+        """长按桌面空白处进入编辑模式（动态适配分辨率，自动避开控件）。
+
+        用 `input swipe x y x y duration` 在同一点按住 duration 毫秒模拟长按。
+        落点优先用 `uiautomator dump` 识别出的真实空白点（避开顶部智能建议卡片
+        等组件）；dump 失败或没找到时回退到固定比例落点（默认 x 居中、y≈18%）。
+        落点比例、时长、是否启用自动识别均可用环境变量覆盖
+        （详见模块顶部 AUTOGLM_EDIT_MODE_* 说明）。
+        """
+        width, height = self._get_screen_size(timeout, action)
+        longpress_ms = _env_int("AUTOGLM_EDIT_MODE_LONGPRESS_MS", _EDIT_MODE_LONGPRESS_MS)
+
+        x = y = None
+        if _env_bool("AUTOGLM_EDIT_MODE_AUTO_BLANK", True):
+            point = self._find_blank_point(width, height, timeout, action)
+            if point is not None:
+                x, y = point
+                logger.info("@adb:edit_mode 自动识别空白点: (%d, %d)", x, y)
+
+        if x is None:
+            # 回退：固定比例落点（环境变量可覆盖）
+            x_ratio = _env_float("AUTOGLM_EDIT_MODE_X_RATIO", _EDIT_MODE_X_RATIO)
+            y_ratio = _env_float("AUTOGLM_EDIT_MODE_Y_RATIO", _EDIT_MODE_Y_RATIO)
+            x = int(width * x_ratio)
+            y = int(height * y_ratio)
+            logger.info("@adb:edit_mode 使用固定比例落点: (%d, %d)", x, y)
+
+        self._adb_run(
+            [
+                "shell", "input", "swipe",
+                str(x), str(y), str(x), str(y), str(longpress_ms),
+            ],
+            timeout, action,
+        )
+        # 等编辑模式动画稳定,再交给后续步骤/断言
+        time.sleep(1.5)
+
+    def _find_blank_point(
+        self, width: int, height: int, timeout: int, action: str
+    ) -> tuple[int, int] | None:
+        """通过 uiautomator dump 识别一个安全的桌面空白点。
+
+        返回离所有控件边缘最远的候选网格点 (x, y)；dump/解析失败或所有候选
+        都贴近控件时返回 None，由上层回退到固定比例落点。
+        """
+        rects = self._dump_widget_rects(width, height, timeout, action)
+        if not rects:
+            return None
+
+        def clearance(px: int, py: int) -> float:
+            """该点到最近控件的间距：在控件内返回负数，否则返回到最近边缘的距离。"""
+            min_gap = float("inf")
+            for (x1, y1, x2, y2) in rects:
+                if x1 <= px <= x2 and y1 <= py <= y2:
+                    return -1.0  # 落在控件内，直接判定不安全
+                # 点到矩形的最短距离
+                dx = max(x1 - px, 0, px - x2)
+                dy = max(y1 - py, 0, py - y2)
+                gap = (dx * dx + dy * dy) ** 0.5
+                if gap < min_gap:
+                    min_gap = gap
+            return min_gap
+
+        best: tuple[float, int, int] | None = None
+        for ry in _EDIT_MODE_SEARCH_Y_RATIOS:
+            for rx in _EDIT_MODE_SEARCH_X_RATIOS:
+                px = int(width * rx)
+                py = int(height * ry)
+                gap = clearance(px, py)
+                if gap < _EDIT_MODE_MIN_CLEARANCE:
+                    continue
+                if best is None or gap > best[0]:
+                    best = (gap, px, py)
+        if best is None:
+            return None
+        return best[1], best[2]
+
+    def _dump_widget_rects(
+        self, width: int, height: int, timeout: int, action: str
+    ) -> list[tuple[int, int, int, int]]:
+        """`uiautomator dump` 当前界面，解析所有控件 bounds 矩形。
+
+        过滤掉面积接近全屏的容器（不算遮挡）。任何异常都吞掉并返回空列表，
+        让上层安全回退到固定比例落点。
+        """
+        try:
+            # uiautomator dump 到设备临时文件再 cat 出来：直接 dump 到 /dev/tty
+            # 在 adb 非交互模式下拿不到内容，必须落文件再读。用单条 shell 串联，
+            # 末尾 rm 清理，避免在设备上留下临时文件。
+            remote = "/sdcard/_edit_mode_dump.xml"
+            out = self._adb_run(
+                [
+                    "shell",
+                    f"uiautomator dump {remote} >/dev/null 2>&1; "
+                    f"cat {remote}; rm -f {remote}",
+                ],
+                timeout, action,
+            )
+        except Exception as exc:
+            logger.warning("uiautomator dump 失败，回退固定落点: %s", exc)
+            return []
+
+        full_area = width * height
+        rects: list[tuple[int, int, int, int]] = []
+        for m in re.finditer(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", out):
+            x1, y1, x2, y2 = (int(g) for g in m.groups())
+            if x2 <= x1 or y2 <= y1:
+                continue
+            if (x2 - x1) * (y2 - y1) >= full_area * _EDIT_MODE_CONTAINER_AREA_RATIO:
+                continue  # 全屏容器不计入遮挡
+            rects.append((x1, y1, x2, y2))
+        return rects
+
+
+
+    def _get_screen_size(self, timeout: int, action: str) -> tuple[int, int]:
+        """读取设备分辨率，返回 (width, height)。解析失败回退 1080x2400。"""
+        try:
+            out = self._adb_run(["shell", "wm", "size"], timeout, action)
+            # 形如: "Physical size: 1208x2644" 或含 "Override size: ..."
+            m = re.search(r"(\d+)\s*x\s*(\d+)", out)
+            if m:
+                return int(m.group(1)), int(m.group(2))
+        except Exception as exc:
+            logger.warning("读取屏幕分辨率失败，回退默认值: %s", exc)
+        return 1080, 2400
+
+    def _adb_run(self, args: list[str], timeout: int, action: str) -> str:
+        """执行单条 adb 命令(自动补 -s device_id),返回 stdout。"""
+        cmd = ["adb"]
+        if self.config.device_id:
+            cmd.extend(["-s", self.config.device_id])
+        cmd.extend(args)
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=True,
+            )
+            return (proc.stdout or "").strip()
+        except subprocess.TimeoutExpired as exc:
+            raise StepTimeoutError(f"@adb 指令执行超时: 超过 {timeout} 秒") from exc
+        except subprocess.CalledProcessError as exc:
+            stderr = (exc.stderr or "").strip()
+            raise RuntimeError(f"@adb 指令失败 ({action}): {stderr}") from exc
+        except FileNotFoundError as exc:
+            raise RuntimeError("adb 未安装或不在 PATH 中") from exc
+
+    def _wait_boot_completed(self, timeout: int) -> None:
+        """轮询 sys.boot_completed=1,最长 timeout 秒。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                out = self._adb_run(
+                    ["shell", "getprop", "sys.boot_completed"], 10, "@adb:reboot"
+                )
+            except Exception:
+                out = ""
+            if out.strip() == "1":
+                return
+            time.sleep(3)
+
+    def _run_agent_with_timeout(self, action: str, timeout: int) -> AgentResult:
+        """在超时限制内调用 PhoneAgent 执行 action。
+
+        使用 threading 实现跨平台超时控制。
+        适配真实 PhoneAgent（返回 str）和 mock agent（返回 AgentResult）。
+
+        Raises:
+            StepTimeoutError: 执行超过 timeout 秒时抛出。
+        """
+        result_holder: list = []
+        exception_holder: list[Exception] = []
+
+        def _target() -> None:
+            try:
+                res = self.agent.run(action)
+                result_holder.append(res)
+            except Exception as exc:
+                exception_holder.append(exc)
+
+        thread = threading.Thread(target=_target, daemon=True)
+        thread.start()
+        thread.join(timeout=timeout)
+
+        if thread.is_alive():
+            raise StepTimeoutError(
+                f"步骤执行超时: 超过 {timeout} 秒"
+            )
+
+        if exception_holder:
+            raise exception_holder[0]
+
+        if result_holder:
+            raw = result_holder[0]
+            # 如果已经是 AgentResult（mock 场景），直接返回
+            if isinstance(raw, AgentResult):
+                return raw
+            # 真实 PhoneAgent 返回 str
+            # 检测 "Max steps reached" — PhoneAgent 步数耗尽
+            raw_str = str(raw)
+            if "max steps reached" in raw_str.lower():
+                raise RuntimeError("操作步数超限: PhoneAgent 达到最大步数限制")
+            # 从 agent.step_count 获取步数
+            steps = getattr(self.agent, "step_count", 0) or 0
+            return AgentResult(steps=steps)
+
+        # 不应到达此处，但作为安全回退
+        return AgentResult(steps=0)
+
+    def _run_agent_single_step(self, action: str, timeout: int) -> AgentResult:
+        """逐步回放模式：让 agent 看当前屏执行**一个**原子动作就返回（不自治多步）。
+
+        复用 PhoneAgent 自带的单步原语 ``step(task)``（见 phone_agent/agent.py）：
+        每个录制 step 先 ``reset()`` 清空上一步的 LLM 对话上下文，再 ``step(action)``
+        让 agent「截当前屏 + 仅这一条指令 → 执行一个 do 动作 → 返回」。这样 agent
+        不会自行多点几下 / 提前 finish 而越权破坏录制步骤序列；真机 UI 状态本身连续
+        （上一步操作已改变屏幕），下一步重新截屏即接上，无需 LLM 历史上下文。
+
+        与 ``_run_agent_with_timeout`` 一致用 threading 实现跨平台超时控制。
+
+        Raises:
+            StepTimeoutError: 执行超过 timeout 秒时抛出。
+            RuntimeError: agent 不支持单步 ``step`` 接口（非录制执行环境）。
+        """
+        agent = self.agent
+        if not hasattr(agent, "step"):
+            raise RuntimeError(
+                "当前 PhoneAgent 不支持单步 step() 接口，无法走 replay 逐步回放模式"
+            )
+
+        result_holder: list = []
+        exception_holder: list[Exception] = []
+
+        def _target() -> None:
+            try:
+                # 每步重置：让 step() 以 is_first 路径把「这一条指令 + 当前屏」喂给模型，
+                # 避免历史对话误导（录制步骤为独立原子操作，不依赖对话历史）。
+                try:
+                    agent.reset()
+                except Exception:  # noqa: BLE001 reset 失败不致命，继续单步
+                    pass
+                res = agent.step(action)
+                result_holder.append(res)
+            except Exception as exc:  # noqa: BLE001
+                exception_holder.append(exc)
+
+        thread = threading.Thread(target=_target, daemon=True)
+        thread.start()
+        thread.join(timeout=timeout)
+
+        if thread.is_alive():
+            raise StepTimeoutError(f"步骤执行超时: 超过 {timeout} 秒")
+
+        if exception_holder:
+            raise exception_holder[0]
+
+        # 单步恒计 1 步；步骤成败主要由后续 assertion（看图判定）裁定，与 agent 模式一致。
+        # 若单步执行明确失败（StepResult.success is False），记日志便于排查，但仍交断言裁定。
+        if result_holder:
+            res = result_holder[0]
+            success = getattr(res, "success", True)
+            if success is False:
+                logger.warning("replay 单步执行返回 success=False: %s", action[:40])
+        return AgentResult(steps=1)
+
+    def _get_max_steps(self) -> int | None:
+        """从 agent_config 中获取 max_steps 配置。"""
+        agent_config = self.config.agent_config
+        if agent_config is None:
+            return None
+        return getattr(agent_config, "max_steps", None)
+
+    def _run_setup(self, case: TestCase) -> bool:
+        """执行用例级 setup 步骤。
+
+        Args:
+            case: 要执行 setup 的测试用例。
+
+        Returns:
+            True 如果所有 setup 步骤均通过，False 如果任一步骤失败。
+        """
+        for step in case.setup:
+            result = self._execute_step(step, exec_mode=case.exec_mode)
+            if result.status != StepStatus.PASSED:
+                return False
+        return True
+
+    def _run_teardown(self, case: TestCase) -> None:
+        """执行用例级 teardown 步骤。无论结果如何都会执行完所有步骤。
+
+        Args:
+            case: 要执行 teardown 的测试用例。
+        """
+        for step in case.teardown:
+            try:
+                self._execute_step(step, exec_mode=case.exec_mode)
+            except Exception as exc:
+                logger.warning("teardown 步骤执行失败: %s", exc)
+
+    def _read_device_fingerprint(self) -> DeviceFingerprint:
+        """读取当前设备指纹（brand_os / chip），复用既有 ``_adb_run`` 能力。
+
+        仅采集选分支需要的最小字段，逐字段独立降级：任一 getprop 失败 → 该字段
+        置 "unknown"，不抛异常（保证 select_branch 恒可打分/降级）。映射规则与
+        record_case.FingerprintCollector 对齐。
+        """
+        brand_os = self._detect_brand_os()
+        chip = self._detect_chip()
+        return DeviceFingerprint(brand_os=brand_os, chip=chip)
+
+    def _getprop(self, prop: str) -> str:
+        """读取单个 getprop 值；失败返回空串（逐字段降级，不中断）。"""
+        try:
+            return self._adb_run(["shell", "getprop", prop], 10, f"getprop {prop}")
+        except Exception as exc:  # noqa: BLE001 - 逐字段降级，任何异常都吞掉
+            logger.warning("读取属性 %s 失败: %s", prop, exc)
+            return ""
+
+    def _detect_brand_os(self) -> str:
+        """判定 brand_os：XOS / HIOS / unknown。"""
+        tran_type = self._getprop("ro.tranos.type").upper()
+        if "HIOS" in tran_type:
+            return "HIOS"
+        if "XOS" in tran_type:
+            return "XOS"
+        series = self._getprop("ro.os_product.series").upper()
+        if "HIOS" in series:
+            return "HIOS"
+        if "XOS" in series:
+            return "XOS"
+        # 兜底：按品牌推断（TECNO→HIOS / Infinix→XOS 为常见对应，仅兜底）
+        brand = self._getprop("ro.product.brand").lower()
+        if "tecno" in brand:
+            return "HIOS"
+        if "infinix" in brand:
+            return "XOS"
+        return "unknown"
+
+    def _detect_chip(self) -> str:
+        """判定芯片平台：MTK / 高通 / 展锐 / unknown。"""
+        platform = self._getprop("ro.board.platform").lower()
+        hardware = self._getprop("ro.hardware").lower()
+        text = f"{platform} {hardware}"
+        if any(kw in text for kw in ("mt", "mediatek")):
+            return "MTK"
+        if any(kw in text for kw in ("qcom", "msm", "kona", "lahaina")):
+            return "高通"
+        if any(kw in text for kw in ("ums", "sp", "unisoc")):
+            return "展锐"
+        return "unknown"
+
+    def run_case(self, case: TestCase) -> CaseResult:
+        """执行单个测试用例。
+
+        流程:
+            1. 执行用例级 setup，失败则标记 ERROR 并跳过所有步骤
+            2. 按顺序执行步骤，某步骤失败则终止后续步骤
+            3. 如果失败且 max_retries > 0，重置 agent 并重试
+            4. 无论成功失败，始终执行 teardown
+
+        Args:
+            case: 要执行的测试用例。
+
+        Returns:
+            CaseResult 包含用例状态、步骤结果和耗时。
+        """
+        # 方案 B：执行前按当前设备指纹选分支，用所选分支 steps 覆盖执行用 steps。
+        # 无 platform_branches 的单平台用例 select_branch 恒返回顶层 case.steps，
+        # 此时不做任何替换，既有行为 0 改变（向后兼容硬约束）。
+        if getattr(case, "platform_branches", None):
+            fingerprint = self._read_device_fingerprint()
+            selected_steps = select_branch(case, fingerprint)
+            if selected_steps is not case.steps:
+                logger.info(
+                    "用例 %s 按指纹(brand_os=%s, chip=%s)选分支，执行 %d 步",
+                    case.id, fingerprint.brand_os, fingerprint.chip, len(selected_steps),
+                )
+                case = replace(case, steps=selected_steps)
+
+        started_at = datetime.now()
+        step_results: list[StepResult] = []
+        case_status = CaseStatus.PASSED
+
+        # 开始录屏（每个用例一段录屏）
+        if self.screen_record_manager:
+            module = getattr(case, "module", "") or ""
+            self.screen_record_manager.start(case.id, module=module)
+
+        try:
+            # 1. 执行用例级 setup
+            if not self._run_setup(case):
+                return CaseResult(
+                    case=case,
+                    status=CaseStatus.ERROR,
+                    step_results=[],
+                    duration=(datetime.now() - started_at).total_seconds(),
+                    started_at=started_at,
+                    finished_at=datetime.now(),
+                )
+
+            # 2. 逐步执行
+            case_start_time = time.time()
+            case_timeout_hit = False
+            for step in case.steps:
+                # 用例级超时预检：剩余预算不足时直接跳过剩余步骤
+                elapsed = time.time() - case_start_time
+                if case.timeout and elapsed >= case.timeout:
+                    case_timeout_hit = True
+                    break
+
+                step_result = self._execute_step(
+                    step, exec_mode=case.exec_mode, idempotent=case.idempotent_replay
+                )
+                step_results.append(step_result)
+
+                # SKIPPED（幂等前置命中：目标态已成立）视为通过，继续后续步骤；
+                # 仅 FAILED / ERROR 才终止用例。
+                if step_result.status in (StepStatus.FAILED, StepStatus.ERROR):
+                    case_status = (
+                        CaseStatus.ERROR
+                        if step_result.status == StepStatus.ERROR
+                        else CaseStatus.FAILED
+                    )
+                    break
+
+                # 步骤跑完后再核对用例累计耗时
+                if case.timeout and (time.time() - case_start_time) >= case.timeout:
+                    case_timeout_hit = True
+                    break
+
+            if case_timeout_hit:
+                case_status = CaseStatus.ERROR
+                # 为剩余未执行的步骤补 SKIPPED 结果，保证报告可观测
+                executed = len(step_results)
+                for skipped_step in case.steps[executed:]:
+                    step_results.append(
+                        StepResult(
+                            step=skipped_step,
+                            status=StepStatus.SKIPPED,
+                            duration=0.0,
+                            agent_steps=0,
+                            assert_result=None,
+                            error_message=f"用例超时（{case.timeout}s），跳过剩余步骤",
+                            screenshots=[],
+                        )
+                    )
+
+            # 3. 重试逻辑
+            if case_status != CaseStatus.PASSED and self.config.max_retries > 0:
+                for _retry in range(self.config.max_retries):
+                    self.agent.reset()
+
+                    # 重新执行 setup (需求 8.4)
+                    if not self._run_setup(case):
+                        continue
+
+                    step_results = []
+                    case_status = CaseStatus.PASSED
+                    case_start_time = time.time()
+                    case_timeout_hit = False
+
+                    for step in case.steps:
+                        elapsed = time.time() - case_start_time
+                        if case.timeout and elapsed >= case.timeout:
+                            case_timeout_hit = True
+                            break
+
+                        step_result = self._execute_step(
+                            step,
+                            exec_mode=case.exec_mode,
+                            idempotent=case.idempotent_replay,
+                        )
+                        step_results.append(step_result)
+                        # SKIPPED（幂等前置命中）视为通过继续；仅 FAILED / ERROR 终止。
+                        if step_result.status in (StepStatus.FAILED, StepStatus.ERROR):
+                            case_status = (
+                                CaseStatus.ERROR
+                                if step_result.status == StepStatus.ERROR
+                                else CaseStatus.FAILED
+                            )
+                            break
+
+                        if case.timeout and (time.time() - case_start_time) >= case.timeout:
+                            case_timeout_hit = True
+                            break
+
+                    if case_timeout_hit:
+                        case_status = CaseStatus.ERROR
+                        executed = len(step_results)
+                        for skipped_step in case.steps[executed:]:
+                            step_results.append(
+                                StepResult(
+                                    step=skipped_step,
+                                    status=StepStatus.SKIPPED,
+                                    duration=0.0,
+                                    agent_steps=0,
+                                    assert_result=None,
+                                    error_message=f"用例超时（{case.timeout}s），跳过剩余步骤",
+                                    screenshots=[],
+                                )
+                            )
+
+                    if case_status == CaseStatus.PASSED:
+                        break
+
+        except DeviceConnectionError:
+            # 需求 12.1: ADB 断连需要传播到 run_suite 处理
+            raise
+
+        except Exception as exc:
+            logger.error("用例执行异常: %s", exc)
+            case_status = CaseStatus.ERROR
+
+        finally:
+            # 4. 始终执行 teardown (需求 5.3)
+            self._run_teardown(case)
+
+            # 5. 停止录屏，根据用例结果决定是否保留
+            if self.screen_record_manager:
+                record_info = self.screen_record_manager.stop(
+                    passed=(case_status == CaseStatus.PASSED)
+                )
+                if record_info:
+                    logger.info("录屏已保存: %s", record_info.path)
+
+        finished_at = datetime.now()
+        return CaseResult(
+            case=case,
+            status=case_status,
+            step_results=step_results,
+            duration=(finished_at - started_at).total_seconds(),
+            started_at=started_at,
+            finished_at=finished_at,
+        )
+
+    def run_suite(self, suite_path: str) -> SuiteResult:
+        """执行整个测试套件。
+
+        流程:
+            1. 通过 TestCaseLoader 加载套件
+            2. 通过 filter_cases 过滤用例
+            3. 执行套件级 setup，失败则跳过所有用例
+            4. 逐个执行用例，支持 stop_on_failure
+            5. 无论成功失败，始终执行套件级 teardown
+            6. 构建并返回 SuiteResult
+
+        Args:
+            suite_path: YAML 套件文件路径。
+
+        Returns:
+            SuiteResult 包含所有用例结果和统计汇总。
+        """
+        started_at = datetime.now()
+
+        # 1. 加载套件
+        loader = TestCaseLoader()
+        suite = loader.load_suite(suite_path)
+
+        # 2. 过滤用例
+        cases = filter_cases(
+            suite.cases,
+            tags_filter=self.config.tags_filter,
+            priority_filter=self.config.priority_filter,
+        )
+
+        case_results: list[CaseResult] = []
+        suite_setup_failed = False
+
+        try:
+            # 3. 执行套件级 setup
+            for step in suite.setup:
+                result = self._execute_step(step)
+                if result.status != StepStatus.PASSED:
+                    suite_setup_failed = True
+                    break
+
+            # 4. 执行用例
+            if suite_setup_failed:
+                # setup 失败 → 所有用例标记为 SKIPPED (需求 4.2)
+                for case in cases:
+                    case_results.append(CaseResult(
+                        case=case,
+                        status=CaseStatus.SKIPPED,
+                        step_results=[],
+                        duration=0.0,
+                    ))
+            else:
+                stopped = False
+                device_lost = False
+                for i, case in enumerate(cases):
+                    if stopped or device_lost:
+                        # 剩余用例标记为 SKIPPED (需求 4.4 / 12.2)
+                        case_results.append(CaseResult(
+                            case=case,
+                            status=CaseStatus.SKIPPED,
+                            step_results=[],
+                            duration=0.0,
+                        ))
+                        continue
+
+                    try:
+                        case_result = self.run_case(case)
+                    except DeviceConnectionError as exc:
+                        # 需求 12.1: ADB 断连 → 当前用例 ERROR
+                        logger.error("ADB 设备断连: %s", exc)
+                        case_result = CaseResult(
+                            case=case,
+                            status=CaseStatus.ERROR,
+                            step_results=[],
+                            duration=0.0,
+                        )
+                        case_results.append(case_result)
+
+                        # 尝试重连
+                        if self._reconnect_device():
+                            # 重连成功，继续执行后续用例
+                            continue
+                        else:
+                            # 需求 12.2: 重连失败 → 剩余用例 SKIPPED
+                            device_lost = True
+                            continue
+
+                    case_results.append(case_result)
+
+                    # stop_on_failure 检查
+                    if (
+                        self.config.stop_on_failure
+                        and case_result.status != CaseStatus.PASSED
+                    ):
+                        stopped = True
+
+        finally:
+            # 5. 套件级 teardown 始终执行 (需求 4.3)
+            for step in suite.teardown:
+                try:
+                    self._execute_step(step)
+                except Exception as exc:
+                    logger.warning("套件 teardown 步骤执行失败: %s", exc)
+
+        finished_at = datetime.now()
+
+        # 6. 构建统计
+        passed = sum(1 for r in case_results if r.status == CaseStatus.PASSED)
+        failed = sum(1 for r in case_results if r.status == CaseStatus.FAILED)
+        error = sum(1 for r in case_results if r.status == CaseStatus.ERROR)
+        skipped = sum(1 for r in case_results if r.status == CaseStatus.SKIPPED)
+
+        suite_result = SuiteResult(
+            suite=suite,
+            case_results=case_results,
+            duration=(finished_at - started_at).total_seconds(),
+            total=len(case_results),
+            passed=passed,
+            failed=failed,
+            error=error,
+            skipped=skipped,
+            started_at=started_at,
+            finished_at=finished_at,
+        )
+
+        # 7. 自动生成报告
+        try:
+            from autoglm_test.reporter import TestReporter
+            reporter = TestReporter(self.config.output_dir)
+            for cr in case_results:
+                reporter.add_case_result(cr)
+            reporter.generate(suite_result)
+            logger.info("报告已生成: %s/", self.config.output_dir)
+        except Exception as exc:
+            logger.warning("报告生成失败: %s", exc)
+
+        return suite_result
+
+

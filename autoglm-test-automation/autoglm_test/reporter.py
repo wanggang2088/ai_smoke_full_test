@@ -1,0 +1,144 @@
+"""测试报告生成器
+
+生成 HTML 和 JSON 格式的测试报告，包含套件统计、用例详情、
+失败步骤截图和断言模型解释。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime
+from pathlib import Path
+
+from jinja2 import Environment, FileSystemLoader
+
+from autoglm_test.models import (
+    AssertResult,
+    CaseResult,
+    CaseStatus,
+    StepResult,
+    StepStatus,
+    SuiteResult,
+    TestCase,
+    TestStep,
+)
+
+
+class TestReporter:
+    """测试报告生成器"""
+
+    def __init__(self, output_dir: str) -> None:
+        self.output_dir = output_dir
+        self._case_results: list[CaseResult] = []
+
+    def add_case_result(self, result: CaseResult) -> None:
+        """添加单个用例结果"""
+        self._case_results.append(result)
+
+    def generate(self, suite_result: SuiteResult) -> None:
+        """生成最终报告（HTML + JSON）"""
+        os.makedirs(self.output_dir, exist_ok=True)
+        self._generate_html(suite_result)
+        self._generate_json(suite_result)
+
+    def _generate_html(self, suite_result: SuiteResult) -> None:
+        """生成 HTML 报告"""
+        template_dir = Path(__file__).parent / "templates"
+        env = Environment(
+            loader=FileSystemLoader(str(template_dir)),
+            autoescape=True,
+        )
+        template = env.get_template("report.html")
+
+        html_content = template.render(
+            suite_name=suite_result.suite.name,
+            total=suite_result.total,
+            passed=suite_result.passed,
+            failed=suite_result.failed,
+            error=suite_result.error,
+            skipped=suite_result.skipped,
+            duration=suite_result.duration,
+            started_at=suite_result.started_at.isoformat() if suite_result.started_at else None,
+            finished_at=suite_result.finished_at.isoformat() if suite_result.finished_at else None,
+            case_results=suite_result.case_results,
+        )
+
+        html_path = os.path.join(self.output_dir, "report.html")
+        with open(html_path, "w", encoding="utf-8") as f:
+            f.write(html_content)
+
+    def _generate_json(self, suite_result: SuiteResult) -> None:
+        """生成 JSON 报告"""
+        data = self._suite_result_to_dict(suite_result)
+        json_path = os.path.join(self.output_dir, "report.json")
+        with open(json_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2, default=self._json_serializer)
+
+    @staticmethod
+    def _json_serializer(obj: object) -> str:
+        """处理 datetime 等不可直接序列化的类型"""
+        if isinstance(obj, datetime):
+            return obj.isoformat()
+        raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+    @staticmethod
+    def _suite_result_to_dict(suite_result: SuiteResult) -> dict:
+        """将 SuiteResult 转换为可序列化的字典"""
+        return {
+            "suite_name": suite_result.suite.name,
+            "suite_description": suite_result.suite.description,
+            "total": suite_result.total,
+            "passed": suite_result.passed,
+            "failed": suite_result.failed,
+            "error": suite_result.error,
+            "skipped": suite_result.skipped,
+            "duration": suite_result.duration,
+            "started_at": suite_result.started_at,
+            "finished_at": suite_result.finished_at,
+            "case_results": [
+                TestReporter._case_result_to_dict(cr)
+                for cr in suite_result.case_results
+            ],
+        }
+
+    @staticmethod
+    def _case_result_to_dict(case_result: CaseResult) -> dict:
+        """将 CaseResult 转换为可序列化的字典"""
+        return {
+            "case_id": case_result.case.id,
+            "case_name": case_result.case.name,
+            "module": case_result.case.module,
+            "status": case_result.status.value,
+            "duration": case_result.duration,
+            "started_at": case_result.started_at,
+            "finished_at": case_result.finished_at,
+            "step_results": [
+                TestReporter._step_result_to_dict(sr)
+                for sr in case_result.step_results
+            ],
+        }
+
+    @staticmethod
+    def _step_result_to_dict(step_result: StepResult) -> dict:
+        """将 StepResult 转换为可序列化的字典"""
+        result: dict = {
+            "action": step_result.step.action,
+            "assertion": step_result.step.assertion,
+            "status": step_result.status.value,
+            "duration": step_result.duration,
+            "agent_steps": step_result.agent_steps,
+            "error_message": step_result.error_message,
+            "screenshots": step_result.screenshots,
+        }
+        if step_result.assert_result is not None:
+            result["assert_result"] = {
+                "passed": step_result.assert_result.passed,
+                "assertion": step_result.assert_result.assertion,
+                "explanation": step_result.assert_result.explanation,
+                "confidence": step_result.assert_result.confidence,
+                "screenshot_path": step_result.assert_result.screenshot_path,
+            }
+        else:
+            result["assert_result"] = None
+        return result

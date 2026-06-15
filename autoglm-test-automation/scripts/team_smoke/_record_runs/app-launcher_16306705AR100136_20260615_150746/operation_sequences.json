@@ -1,0 +1,21 @@
+{
+  "meta": {
+    "generated_by": "record_case.py --collector screencap",
+    "generated_at": "2026-06-15 15:07:49",
+    "operation_count": 0,
+    "error": null
+  },
+  "operation_sequences": [
+    {
+      "fingerprint": {
+        "brand_os": "XOS",
+        "brand": "Infinix",
+        "chip": "高通",
+        "resolution": "1208x2644",
+        "serial": "16306705AR100136"
+      },
+      "error": null,
+      "operations": []
+    }
+  ]
+}

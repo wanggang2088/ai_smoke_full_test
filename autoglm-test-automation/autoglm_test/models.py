@@ -1,0 +1,195 @@
+"""AutoGLM 测试系统核心数据模型
+
+定义测试用例、执行结果和配置相关的所有数据结构。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+from typing import Any
+
+
+class Priority(Enum):
+    """用例优先级"""
+    P0 = "P0"  # 冒烟级
+    P1 = "P1"  # 核心功能
+    P2 = "P2"  # 一般功能
+    P3 = "P3"  # 边缘场景
+
+
+class StepStatus(Enum):
+    """步骤执行状态"""
+    PASSED = "passed"
+    FAILED = "failed"
+    ERROR = "error"
+    SKIPPED = "skipped"
+
+
+class CaseStatus(Enum):
+    """用例执行状态"""
+    PASSED = "passed"
+    FAILED = "failed"
+    ERROR = "error"
+    SKIPPED = "skipped"
+
+
+@dataclass
+class TestStep:
+    """单个测试步骤"""
+    action: str                          # 自然语言操作描述
+    assertion: str | None = None         # 自然语言断言（可选）
+    timeout: int = 60                    # 步骤超时（秒）
+    screenshot_before: bool = False      # 执行前截图
+    screenshot_after: bool = True        # 执行后截图
+    # ---- 步级幂等开关（缺省 False）----
+    # True 时：执行本步 action 前，先用 step.assertion 判断"目标态是否已成立"，
+    #          已成立则跳过该 action（StepResult 标 SKIPPED），不成立才正常执行。
+    #          专治 toggle 开关类（如 Glow Effect / Follow System Colors）——录制态与
+    #          回放态不一致时，单纯"点击切换"会把开关反向翻转导致断言失败。
+    #          只给开关/单选这类"目标态明确、可单帧判定"的步骤开，导航/选择步不要开
+    #          （避免误判已达成而跳过真实操作）。与案级 idempotent_replay 取并集生效。
+    idempotent: bool = False
+    # ---- 坐标优先回放：A′ 归一化比例坐标（缺省 None 时仍走原视觉/agent 路径）----
+    # 取值 [rx, ry]，rx = 录制点击 x / 录制屏宽、ry = 录制点击 y / 录制屏高，分辨率无关。
+    # 专治"选第N个并列小目标"（色块/形状/缩略图等）——执行端 agent 估小目标坐标极不稳，
+    # 点飞会破坏现场。回放策略「坐标优先 + 视觉兜底」：runner 先读当前设备 wm size 还原
+    # 像素直接 adb tap（同机/同系列一次必中、不调 AI、换分辨率自动缩放、用例不用改）；
+    # 仅当该步 assertion 未过，才退回让 agent 视觉补点一次。只给小目标 tap 步写入，
+    # 导航/滑动/开关步不写（仍走视觉，避免坐标漂移误点）。
+    replay_ratio: list[float] | None = None
+
+
+@dataclass
+class PlatformBranch:
+    """平台分支（方案 B）：同一逻辑用例在某品牌/平台的差异步骤序列。
+
+    与 record_case.py 的 PlatformBranch 语义一致（label / match / steps）。
+    由 loader 在解析含 platform_branches 的用例时填充；执行端 runner 按当前
+    设备指纹选取匹配分支执行。
+    """
+    label: str                                       # 品牌/平台标识，如 HIOS / XOS
+    match: dict = field(default_factory=dict)        # 匹配条件，如 {"brand_os": "HIOS", "chip": "any"}
+    steps: list[TestStep] = field(default_factory=list)  # 该分支的步骤序列
+
+
+@dataclass
+class TestCase:
+    """测试用例"""
+    id: str
+    name: str
+    steps: list[TestStep]
+    module: str = ""                     # 所属模块
+    priority: Priority = Priority.P1
+    tags: list[str] = field(default_factory=list)
+    timeout: int = 300                   # 用例超时（秒）
+    setup: list[TestStep] = field(default_factory=list)
+    teardown: list[TestStep] = field(default_factory=list)
+    # ---- 方案 B 平台分支扩展（可选，缺省时与单平台普通用例行为完全一致）----
+    platform_branches: list[PlatformBranch] = field(default_factory=list)  # 空 = 单平台普通用例
+    default_branch: str | None = None    # 无匹配分支时的降级分支 label
+    # ---- 执行模式（录制反推用例逐步回放，缺省 agent 即既有自治模式）----
+    # "agent"  : 每步把 action 当高层任务交 PhoneAgent.run 自治多步执行（默认，向后兼容）。
+    # "replay" : 录制类用例逐步回放——每步只让 agent 看当前屏执行一个原子动作（PhoneAgent.step）
+    #            就交回 runner，不自行多步/不提前 finish，避免越权破坏录制步骤序列。
+    exec_mode: str = "agent"
+    # ---- 幂等回放开关（解决"用例已执行过/残留态导致 toggle 翻车"问题）----
+    # True 时：执行每个主步骤的 action 前，先用 step.assertion 判断"目标态是否已成立"，
+    #          已成立则跳过该 action（StepResult 标 SKIPPED），不成立才正常执行。
+    #          适用于 toggle 开关、单选项、导航等已达目标态时重复操作会出错/无意义的场景。
+    #          代价是每个有断言的步骤多一次视觉断言调用。缺省 False 时行为与既有完全一致。
+    idempotent_replay: bool = False
+
+
+@dataclass
+class TestSuite:
+    """测试套件"""
+    name: str
+    cases: list[TestCase]
+    description: str = ""
+    setup: list[TestStep] = field(default_factory=list)
+    teardown: list[TestStep] = field(default_factory=list)
+
+
+@dataclass
+class Screenshot:
+    """截图信息"""
+    path: str                            # 截图文件路径
+    label: str                           # 截图标签
+    timestamp: datetime                  # 截图时间戳
+    base64_content: str = ""             # base64 编码内容
+
+
+@dataclass
+class AssertResult:
+    """断言结果"""
+    passed: bool
+    assertion: str                       # 原始断言描述
+    explanation: str                     # 模型对判断的解释
+    confidence: float                    # 置信度 0.0-1.0
+    screenshot_path: str | None = None
+
+    @dataclass
+    class Screenshot:
+        """截图信息"""
+        path: str                            # 截图文件路径
+        label: str                           # 截图标签
+        timestamp: datetime                  # 截图时间戳
+        base64_content: str = ""             # base64 编码内容
+
+
+
+
+
+@dataclass
+class StepResult:
+    """步骤执行结果"""
+    step: TestStep
+    status: StepStatus
+    duration: float                      # 耗时（秒）
+    agent_steps: int                     # PhoneAgent 执行的步数
+    assert_result: AssertResult | None = None
+    error_message: str | None = None
+    screenshots: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CaseResult:
+    """用例执行结果"""
+    case: TestCase
+    status: CaseStatus
+    step_results: list[StepResult]
+    duration: float
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+
+
+@dataclass
+class SuiteResult:
+    """套件执行结果"""
+    suite: TestSuite
+    case_results: list[CaseResult]
+    duration: float
+    total: int
+    passed: int
+    failed: int
+    error: int
+    skipped: int
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+
+
+@dataclass
+class RunnerConfig:
+    """执行引擎配置"""
+    model_config: Any = None                  # 模型配置（复用 Open-AutoGLM）
+    agent_config: Any = None                  # Agent 配置
+    device_id: str | None = None              # ADB 设备 ID
+    output_dir: str = "test_results"          # 输出目录
+    max_retries: int = 1                      # 失败重试次数
+    stop_on_failure: bool = False             # 遇到失败是否停止
+    parallel: bool = False                    # 是否并行执行（预留）
+    tags_filter: list[str] | None = None      # 按标签过滤用例
+    priority_filter: list[Priority] | None = None  # 按优先级过滤
+    record_retention: str = "failed_only"     # 录屏保留策略: all / failed_only / none

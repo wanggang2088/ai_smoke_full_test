@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+import random
+
 from PIL import Image, ImageDraw, ImageFont
 
 # OpenAI 兼容异常分类（复用 generate_cases.py 的导入风格）。openai 未安装时降级为
@@ -58,6 +60,45 @@ DEFAULT_AI_TIMEOUT = 90
 DEFAULT_TEMPERATURE = 0.3
 # AI 失败兜底时的占位断言文案（待研发确认）。
 FALLBACK_ASSERTION = "操作后界面应出现预期变化（待研发确认）"
+
+
+# ============================================================================
+# 429 限流重试退避配置（账号级 429/智谱1305 限流时，单步反推不应被一次打掉而降级为
+# 坐标兜底）。反推是离线一次性流程，可承受较长退避以骑过限流窗口。均可经环境变量覆盖。
+# ============================================================================
+
+
+def _env_int(name: str, default: int) -> int:
+    """读环境变量为正整数；非法/缺失回退默认，不抛异常。"""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return val if val >= 1 else default
+
+
+def _env_float(name: str, default: float) -> float:
+    """读环境变量为非负浮点；非法/缺失回退默认，不抛异常。"""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return val if val >= 0 else default
+
+
+# 默认重试次数（构造参数缺省值）。429 偏多的账号可调高（如 6）。
+DEFAULT_MAX_RETRIES = _env_int("AUTOGLM_REVERSE_MAX_RETRIES", 4)
+# rate_limit 专用退避：base * 2**attempt，封顶 cap，再叠 ±15% 抖动（5/10/20/30…）。
+RATE_LIMIT_BACKOFF_BASE = _env_float("AUTOGLM_REVERSE_RL_BACKOFF", 5.0)
+RATE_LIMIT_BACKOFF_CAP = _env_float("AUTOGLM_REVERSE_RL_BACKOFF_CAP", 30.0)
+# 其它可重试错误（timeout/api_error）退避基数：base**attempt（1/2/4…）。
+GENERIC_BACKOFF_BASE = 2.0
 
 
 # ============================================================================
@@ -124,15 +165,14 @@ class AIStepResult:
 
 PROMPT_TAP = """这是 Android 手机录屏的截图，用于反推**当前这一步**用户点了什么、点完后界面变成什么样。
 
-- **图 1（前一帧，干净无标记）**：上一步操作刚完成时的画面。注意：此画面也接近「当前这一步操作前的画面」——即用户看到的、即将要点的那个目标元素**通常仍在这一帧上**。
-- **图 2（当前帧 + 红色十字+圆圈标记 ({x}, {y})）**：红色标记是工具叠加上去的、**仅用于告诉你本步点击的位置在哪**，真机上并不存在。**只用图 2 来判断点了哪个元素（label）与操作意图（action）**。此画面是**抬手瞬间**的截图，对于「立即跳页/立即生效」的按钮（如 Apply / 确定 / OK / 关闭 / 返回），目标元素**可能已消失或被新画面覆盖**。
-- **图 3（当前帧，干净无标记）**：与图 2 是同一时刻、但没有任何红色标记的原图。**assertion 必须只依据图 3 来写**，这样绝不会把红色标记误当成界面内容。
+- **图 1（点击前一帧 + 红色十字+圆圈标记 ({x}, {y})）**：这是用户**点击前**的画面，红色标记标在本步点击的位置上。红色标记是工具叠加的、真机上并不存在。**这一帧是判断"点了哪个元素（label）与操作意图（action）"的主依据**——因为被点的目标元素在点击前仍清晰可见（点击后常已消失/跳页/被新画面覆盖）。
+- **图 2（点击后当前帧 + 红色标记 ({x}, {y})）**：这是**抬手瞬间（点击完成后）**的画面，同一位置也标了红色标记。它用于看点击产生的**效果**（页面切换、选中态变化、弹窗出现）；但对"立即跳页/立即生效"的按钮，目标元素**可能已消失**，故识别点了什么**以图 1 为准**。
+- **图 3（点击后当前帧，干净无标记）**：与图 2 同一时刻、但无任何红色标记的原图。**assertion 必须只依据图 3 来写**，绝不会把红色标记误当成界面内容。
 
 **反推策略**：
-1. 优先看图 2 标记位置周围有什么真实可点元素（按钮/菜单项/图标）。
-2. 如果图 2 标记位置看不到具体元素或位置异常（比如落在搜索框/状态栏/桌面背景这种"不太可能是用户点击意图"的区域），改看**图 1 同一位置**有什么元素——那个就是用户实际点的目标。
-3. 结合图 1 与图 2 的差异（页面切换/选中态变化/弹窗出现）反推用户的操作意图。
-4. **以图 2（当前帧）实际选中态为准，切勿沿用上一步的判断**：当一行/一组里有多个相邻可选项（如风格 HiOS↔Vision Art、颜色 A↔B、形状切换），用户常在它们之间来回切换。务必对比图 1 与图 2 中**高亮/选中边框落在哪个选项上**——如果选中项从图 1 的 X 变成了图 2 的 Y，本步就是"选择 Y / 切换到 Y"，**不要因为上一步选了 X 就继续写 X**。同时参考标记坐标落在该行的左/右位置佐证到底点的是哪一个。
+1. **识别"点了什么"以图 1（点击前+标记）为主**：看图 1 标记位置上/周围有什么真实可点元素（按钮/菜单项/图标/色块/形状）——那就是用户实际点的目标。
+2. 再看图 2（点击后）确认点击**效果**：页面是否切换、哪个选项变成选中态、是否弹出新面板。若图 1 标记处与图 2 效果矛盾，**以图 1 的元素 + 图 2 的效果**综合判断意图（例如图 1 标记在"展开箭头"上、图 2 面板展开了 → action 是"点击展开箭头展开面板"，**不是**滑动、也不是关闭）。
+3. **选中态切换**：当一行/一组里有多个相邻可选项（风格 HiOS↔Vision Art、颜色 A↔B、形状切换），对比图 1 与图 2 中**高亮/选中边框落在哪个选项**——若选中项从图 1 的 X 变成图 2 的 Y，本步是"选择 Y / 切换到 Y"。同时参考标记坐标在该行的左/右位置佐证点的是哪一个。
 
 请告诉我：
 
@@ -179,9 +219,9 @@ PROMPT_TAP = """这是 Android 手机录屏的截图，用于反推**当前这�
 
 PROMPT_LONGPRESS = """这是 Android 手机录屏的截图，用于反推**当前这一步**用户长按了什么。
 
-- **图 1（前一帧，干净无标记）**：上一步操作刚完成时的画面（也接近当前这一步长按前的画面）。
-- **图 2（当前帧 + 黄色长十字标记 ({x}, {y})）**：黄色标记是工具叠加的、**仅用于告诉你长按位置在哪**，真机上不存在；只用它判断长按了哪（label/action）。
-- **图 3（当前帧，干净无标记）**：与图 2 同一时刻但无标记的原图。**assertion 必须只依据图 3 来写**。
+- **图 1（长按前一帧 + 黄色长十字标记 ({x}, {y})）**：用户**长按前**的画面，黄色标记标在长按位置上。黄色标记工具叠加、真机不存在。**判断长按了哪（label/action）以这一帧为主**——长按目标在按下前清晰可见。
+- **图 2（长按后当前帧 + 黄色标记 ({x}, {y})）**：抬手后的画面，同位置标黄色标记，用于看长按**效果**（如弹出菜单）。
+- **图 3（长按后当前帧，干净无标记）**：与图 2 同一时刻但无标记的原图。**assertion 必须只依据图 3 来写**。
 
 请告诉我：
 1. **label**：长按命中的元素或区域（如「桌面空白处」「Chrome 图标」「某条聊天记录」），无具体元素则给「屏幕空白处」。
@@ -231,6 +271,32 @@ def _strip_code_fence(text: str) -> str:
     return text
 
 
+# 抢救式字段提取正则：当整体 JSON 解析失败（模型偶发返回畸形/截断 JSON）时，按字段名
+# 直接抠出 label/action/assertion 的字符串值，避免一次解析失败就把整步降级为坐标兜底。
+_FIELD_SALVAGE_RES = {
+    "label": re.compile(r'"label"\s*:\s*"((?:[^"\\]|\\.)*)"'),
+    "action": re.compile(r'"action"\s*:\s*"((?:[^"\\]|\\.)*)"'),
+    "assertion": re.compile(r'"assertion"\s*:\s*"((?:[^"\\]|\\.)*)"'),
+}
+
+
+def _salvage_json_fields(raw: str) -> dict:
+    """整体 JSON 解析失败时，正则抢救 ``label`` / ``action`` / ``assertion`` 字符串值。
+
+    仅抠取三个已知字段的字符串字面量并还原常见转义（``\\"`` / ``\\n`` 等），中文原样保留。
+    返回命中字段的 dict（可能为空）。供 :meth:`call_ai_vision` 在 ``json.loads`` 失败后
+    抢救可用内容，减少 json_parse_error 兜底（R3.1）。
+    """
+    out: dict = {}
+    for key, rx in _FIELD_SALVAGE_RES.items():
+        m = rx.search(raw or "")
+        if m:
+            val = m.group(1)
+            val = val.replace('\\"', '"').replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\")
+            out[key] = val
+    return out
+
+
 def _try_load_font(size: int = 30):
     """尝试加载系统中文字体；失败回退默认字体（标记仍可见，仅文字偏小）。"""
     for font_path in (
@@ -261,7 +327,7 @@ class VisionAIReverser:
         steps, ai_calls = reverser.reverse(run_dir)
     """
 
-    def __init__(self, client, model: str = DEFAULT_MODEL, max_retries: int = 3):
+    def __init__(self, client, model: str = DEFAULT_MODEL, max_retries: int = DEFAULT_MAX_RETRIES):
         """初始化反推器。
 
         :param client: OpenAI 兼容客户端实例（如 ``OpenAI(api_key, base_url)``），
@@ -390,6 +456,12 @@ class VisionAIReverser:
                 try:
                     obj = json.loads(_strip_code_fence(raw))
                 except json.JSONDecodeError as e:
+                    # 整体解析失败 → 正则抢救三字段，命中 action/label 即视为可用（R3.1）。
+                    salvaged = _salvage_json_fields(raw)
+                    if salvaged.get("action") or salvaged.get("label"):
+                        salvaged.setdefault("_raw", raw)
+                        salvaged["_salvaged"] = True
+                        return salvaged
                     last_reason = "json_parse_error"
                     last_message = f"JSON 解析失败：{e}；raw={raw!r}"
                 else:
@@ -405,17 +477,47 @@ class VisionAIReverser:
                 last_reason = "rate_limit"
                 last_message = f"{type(e).__name__}: {e}"
             except APIError as e:  # type: ignore
-                last_reason = "api_error"
-                last_message = f"{type(e).__name__}: {e}"
+                # 智谱可能把 429/1305 限流包在通用 APIError 里返回，按消息识别为 rate_limit
+                # 以走更长退避（否则当 api_error 短退避会很快放弃）。
+                msg = f"{type(e).__name__}: {e}"
+                last_reason = "rate_limit" if self._is_rate_limit_message(msg) else "api_error"
+                last_message = msg
             except Exception as e:  # noqa: BLE001
-                last_reason = "api_error"
-                last_message = f"{type(e).__name__}: {e}"
+                msg = f"{type(e).__name__}: {e}"
+                last_reason = "rate_limit" if self._is_rate_limit_message(msg) else "api_error"
+                last_message = msg
 
-            # 指数退避：1s / 2s / 4s …（最后一次尝试不再 sleep，直接抛出）
+            # 退避后重试（最后一次尝试不再 sleep，直接抛出）。rate_limit 用更长退避
+            # （RATE_LIMIT_BACKOFF_BASE*2**n 封顶 cap）骑过账号级限流窗口；其它错误用
+            # 轻量指数退避（2**n）。叠 ±15% 抖动避免多机同步重试。
             if attempt < max_retries - 1:
-                time.sleep(2 ** attempt)
+                time.sleep(self._retry_backoff_seconds(attempt, last_reason))
 
         raise AIVisionError(last_message, reason=last_reason)
+
+    # 限流消息特征（智谱 1305 配额/并发、HTTP 429、rate limit 文案）。
+    _RATE_LIMIT_HINTS = ("429", "1305", "rate limit", "rate_limit", "too many requests", "限流", "频繁")
+
+    @classmethod
+    def _is_rate_limit_message(cls, message: str) -> bool:
+        """从异常文案判断是否属于限流类错误（用于走更长退避）。"""
+        low = (message or "").lower()
+        return any(h in low for h in cls._RATE_LIMIT_HINTS)
+
+    @staticmethod
+    def _retry_backoff_seconds(attempt: int, reason: Optional[str]) -> float:
+        """按失败原因计算重试退避秒数（含 ±15% 抖动）。
+
+        - ``rate_limit``：``RATE_LIMIT_BACKOFF_BASE * 2**attempt`` 封顶
+          ``RATE_LIMIT_BACKOFF_CAP``（默认 5/10/20/30…），骑过账号级 429 窗口；
+        - 其它（timeout/api_error）：``GENERIC_BACKOFF_BASE**attempt``（1/2/4…）。
+        """
+        if reason == "rate_limit":
+            delay = min(RATE_LIMIT_BACKOFF_BASE * (2 ** attempt), RATE_LIMIT_BACKOFF_CAP)
+        else:
+            delay = float(GENERIC_BACKOFF_BASE ** attempt)
+        jitter = 1.0 + random.uniform(-0.15, 0.15)
+        return max(0.0, delay * jitter)
 
     def reverse_op(
         self,
@@ -423,22 +525,33 @@ class VisionAIReverser:
         marked_curr_png: Path,
         prev_unmarked_png: Path,
         curr_unmarked_png: Optional[Path] = None,
+        marked_prev_png: Optional[Path] = None,
     ) -> AIStepResult:
         """对单个 op 调 AI 反推，返回 :class:`AIStepResult`。
 
-        根据 ``op_type`` 选取对应 prompt（tap/longpress/swipe），发送三图
-        (prev_unmarked, marked_curr, curr_unmarked) 调用 :meth:`call_ai_vision`：
-        ``marked_curr`` 仅供 AI 定位"点了哪/滑了哪"（判 label/action），
-        ``curr_unmarked``（干净当前帧）供 AI 判断 assertion 的最终可见状态——
-        这样判断断言的图上没有任何红色/黄色调试标注，从结构上杜绝模型把标记
-        误当成界面元素（如"显示红色 TAP 标记"）。AI 成功 → ``label_source="ai"``；
-        失败 → 降级为 Coord_Fallback_Step（坐标级 ``action`` + ``label_source="none"`` +
-        ``failed_reason`` 归类），不抛异常（R3.1）。
+        根据 ``op_type`` 选取对应 prompt（tap/longpress/swipe）调用 :meth:`call_ai_vision`。
+
+        **tap/longpress 的「点击前识别帧」策略（关键）**：抬手截图（当前帧）是点击
+        *完成后* 的画面，被点元素常已消失/跳页/被覆盖，无法可靠识别"点了什么"。故对
+        tap/longpress，**把点击标记打在「前一帧」（即点击前、目标元素仍在的画面）上**
+        （``marked_prev_png``），作为 label/action 的**主识别图**；当前帧（标注/干净）
+        仅用于看点击效果与写 assertion。swipe 不受影响（方向箭头 + 滚动后内容均在当前帧）。
+
+        图序：
+          - tap/longpress：``[marked_prev, marked_curr, curr_unmarked]``——图1=点击前+标记
+            （识别点了哪个元素，主依据）、图2=点击后+标记（看效果/选中态）、图3=点击后干净
+            （写 assertion）。``marked_prev`` 缺失时回退用 ``prev_unmarked``。
+          - swipe：``[prev_unmarked, marked_curr, curr_unmarked]``（保持原行为）。
+
+        AI 成功 → ``label_source="ai"``；失败 → 降级为 Coord_Fallback_Step（坐标级
+        ``action`` + ``label_source="none"`` + ``failed_reason`` 归类），不抛异常（R3.1）。
 
         :param op: 操作记录 dict。
-        :param marked_curr_png: 当前帧标注图路径（仅用于定位）。
+        :param marked_curr_png: 当前帧标注图路径。
         :param prev_unmarked_png: 前一帧未标注原图路径。
-        :param curr_unmarked_png: 当前帧未标注原图路径（供 assertion 判断；缺省时退回仅用标注图）。
+        :param curr_unmarked_png: 当前帧未标注原图路径（供 assertion 判断；缺省退回标注图）。
+        :param marked_prev_png: 前一帧标注图路径（tap/longpress 的点击前识别主图；缺省回退
+            ``prev_unmarked_png``）。
         :returns: 反推结果 :class:`AIStepResult`。
         """
         started = time.monotonic()
@@ -471,14 +584,20 @@ class VisionAIReverser:
                 duration_ms=duration_ms,
             )
 
-        # 三图：[prev_unmarked, marked_curr, curr_unmarked]。prev 可能缺失（理论上 op_1 应有 initial）。
-        # marked_curr 供定位（label/action）；curr_unmarked（干净帧）供 assertion 判断，
-        # 避免红色/黄色标记被误当成界面元素。
+        # 图序与「点击前识别帧」策略（见方法 docstring）：
+        #   - tap/longpress：图1 用 marked_prev（点击前+标记，识别点了哪个元素的主依据），
+        #     缺失则回退 prev_unmarked；随后 marked_curr（点击后+标记）、curr_unmarked（断言）。
+        #   - swipe：图1 用 prev_unmarked（保持原行为），随后 marked_curr、curr_unmarked。
         images_b64: list[str] = []
-        prev_path = Path(prev_unmarked_png) if prev_unmarked_png is not None else None
-        if prev_path is not None and prev_path.exists():
+        is_tap_like = op_type in ("tap", "longpress")
+        first_frame: Optional[Path] = None
+        if is_tap_like and marked_prev_png is not None and Path(marked_prev_png).exists():
+            first_frame = Path(marked_prev_png)
+        elif prev_unmarked_png is not None and Path(prev_unmarked_png).exists():
+            first_frame = Path(prev_unmarked_png)
+        if first_frame is not None:
             images_b64.append(
-                base64.b64encode(prev_path.read_bytes()).decode("utf-8")
+                base64.b64encode(first_frame.read_bytes()).decode("utf-8")
             )
         images_b64.append(
             base64.b64encode(Path(marked_curr_png).read_bytes()).decode("utf-8")
@@ -505,14 +624,96 @@ class VisionAIReverser:
             )
 
         duration_ms = (time.monotonic() - started) * 1000.0
+        label = ai.get("label", "") or ""
+        action = ai.get("action") or self._coord_fallback_action(op)
+        assertion = ai.get("assertion") or FALLBACK_ASSERTION
+        # action↔assertion 一致性兜底（仅对 tap 类点击有意义）：当 action 自称"关闭/收起
+        # 某面板"、assertion 却描述"该面板正显示/弹出"时判为矛盾，把误判的关闭动作改写为
+        # "打开/展开"语义并标注待研发确认（详见 _reconcile_action_assertion）。
+        if op_type == "tap":
+            action = self._reconcile_action_assertion(label, action, assertion)
+            # op_type↔动作动词一致性：tap 操作不应被描述成"滑动/拖动"。命中则按点击语义
+            # 改写并标注待研发确认（详见 _enforce_tap_not_swipe）。
+            action = self._enforce_tap_not_swipe(label, action)
         return AIStepResult(
-            label=ai.get("label", "") or "",
-            action=ai.get("action") or self._coord_fallback_action(op),
-            assertion=ai.get("assertion") or FALLBACK_ASSERTION,
+            label=label,
+            action=action,
+            assertion=assertion,
             label_source="ai",
             ai_raw=ai,
             failed_reason=None,
             duration_ms=duration_ms,
+        )
+
+    # action 中表示"关闭/收起"的动词；assertion 中表示"显示/弹出"的状态词；以及在
+    # action 与 assertion 间需要共现的 UI 容器名词。三者同时命中（且容器名词在
+    # action、assertion 中都出现）才判矛盾，避免"返回到含控件的另一页面"等正常导航误伤。
+    _DISMISS_KEYWORDS = ("关闭", "收起", "退出", "取消", "done", "dismiss", "close")
+    _APPEAR_KEYWORDS = ("显示", "弹出", "出现", "展开", "打开")
+    _UI_CONTAINER_NOUNS = ("面板", "界面", "设置", "对话框", "弹框", "弹窗", "菜单")
+    # 断言里出现这些"已导航离开/回到主屏"信号时，关闭动作是合法的（关掉容器→回桌面/到
+    # 新页面），不应判矛盾。避免"点Done关闭面板→主屏幕显示应用图标"被误纠（主屏幕的
+    # "界面"二字与 action 的"界面"共现属巧合，并非同一个容器仍显示）。
+    _NAVIGATED_AWAY_KEYWORDS = ("主屏幕", "桌面", "应用图标", "launcher", "home", "主界面", "主页")
+
+    @classmethod
+    def _detect_action_assertion_conflict(cls, action: str, assertion: str) -> bool:
+        """检测「动作说关闭某容器、断言却说该容器正显示」的自相矛盾。
+
+        判定须同时成立：
+          1. action 含关闭类动词（关闭/收起/退出/取消/Done/close 等）；
+          2. assertion 含显示类状态词（显示/弹出/出现/展开/打开）；
+          3. 存在某个 UI 容器名词（面板/界面/设置/对话框/弹框/弹窗/菜单）**同时**出现在
+             action 与 assertion 中——即动作要关的、正是断言说还在显示的那个容器；
+          4. 排除项：assertion 描述"已回到主屏幕/桌面/到达另一页面"（含主屏幕/桌面/
+             应用图标/home 等）时，关闭动作合法（容器已关、导航离开），**不判矛盾**。
+
+        第 3 条要求容器名词共现，避免"点返回回到设置主页"误判；第 4 条排除"点Done关面板
+        →回主屏幕"这类正常关闭+导航（assertion 的"界面"指主屏幕而非被关容器）。
+        """
+        a_low = action.lower()
+        if not any(k in action or k in a_low for k in cls._DISMISS_KEYWORDS):
+            return False
+        if not any(k in assertion for k in cls._APPEAR_KEYWORDS):
+            return False
+        s_low = assertion.lower()
+        if any(k in assertion or k in s_low for k in cls._NAVIGATED_AWAY_KEYWORDS):
+            return False
+        return any(
+            noun in action and noun in assertion for noun in cls._UI_CONTAINER_NOUNS
+        )
+
+    @classmethod
+    def _reconcile_action_assertion(cls, label: str, action: str, assertion: str) -> str:
+        """矛盾时把"关闭类"动作改写为"打开/展开"语义并标注待研发确认；否则原样返回。"""
+        if not cls._detect_action_assertion_conflict(action, assertion):
+            return action
+        target = (label or "").strip() or "该元素"
+        return (
+            f"点击{target}，打开/展开对应面板"
+            f"（反推疑似将'打开'误判为'关闭'，已按断言修正，待研发确认）"
+        )
+
+    # tap 操作绝不应被描述成滑动/拖动（录制 op_type 已确定是点击）。这些"滑动类"动词
+    # 一旦出现在 tap 步的 action 里，即为反推把点击误判成了滑动。注意只匹配"滑动/拖动"
+    # 等动词，不匹配名词"滑块"，避免"点击滑块"被误伤。
+    _SWIPE_VERBS = ("滑动", "拖动", "滑向", "划动", "拖拽", "swipe", "drag", "向上滑", "向下滑", "向左滑", "向右滑")
+
+    @classmethod
+    def _enforce_tap_not_swipe(cls, label: str, action: str) -> str:
+        """tap 步 action 含滑动类动词时按点击语义改写并标注待研发确认；否则原样返回。
+
+        录制原始 op_type 已确定本步是 tap（点击），若 AI 反推文案出现"向右滑动/拖动…"
+        则属于操作类型与动作动词不符（把点击误读成了滑动）。此处确定性纠正，避免靠反复
+        调 prompt。仅按动词判定，名词"滑块"不触发（如"点击滑块"正常保留）。
+        """
+        a_low = action.lower()
+        if not any(v in action or v in a_low for v in cls._SWIPE_VERBS):
+            return action
+        target = (label or "").strip() or "该元素"
+        return (
+            f"点击{target}"
+            f"（原反推为滑动动作、与录制的点击操作类型不符已修正，待研发确认）"
         )
 
     @staticmethod
@@ -598,11 +799,19 @@ class VisionAIReverser:
 
             # 双图选取（R2.2）：op_1 prev=Initial，op_N≥2 prev=上一步未标注原图。
             prev_png = initial_png if n == 1 else screenshots_dir / f"op_{n - 1:03d}.png"
+            marked_prev: Optional[Path] = None  # tap/longpress 的点击前识别图（见下）
 
             if curr_src.exists():
                 # 在当前帧标注落点 / 方向 → screenshots_marked/（R2.7）。
                 self.mark_image(curr_src, marked_curr, op)
-                result = self.reverse_op(op, marked_curr, prev_png, curr_src)
+                # tap/longpress：额外把点击标记打在「前一帧（点击前）」上作为识别主图，
+                # 解决抬手截图丢失"点击瞬间目标元素"的问题（详见 reverse_op）。
+                if op.get("op_type") in ("tap", "longpress") and prev_png.exists():
+                    marked_prev = marked_dir / f"op_{n:03d}_prev.png"
+                    self.mark_image(prev_png, marked_prev, op)
+                result = self.reverse_op(
+                    op, marked_curr, prev_png, curr_src, marked_prev_png=marked_prev
+                )
                 curr_recorded: Optional[str] = str(marked_curr)
             else:
                 # 当前帧截图缺失（screencap 失败，R1.8）→ 无图可喂，直接坐标级兜底，
@@ -639,6 +848,7 @@ class VisionAIReverser:
                     "model": self.model,
                     "prev_frame": str(prev_png),
                     "prev_frame_exists": prev_png.exists(),
+                    "marked_prev_frame": str(marked_prev) if marked_prev else None,
                     "curr_frame": curr_recorded,
                     "request": {
                         "op_type": op.get("op_type"),

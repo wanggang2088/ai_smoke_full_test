@@ -145,16 +145,25 @@ def select_branch(case: TestCase, fingerprint: DeviceFingerprint | Any) -> list[
 # ---------------------------------------------------------------------------
 ADB_SHORTCUT_PREFIX = "@adb:"
 
-# keyevent 类直通：@adb:home / @adb:back
+# keyevent 类直通：@adb:home / @adb:back / @adb:volume_up / @adb:volume_down / @adb:volume_mute
+# 物理按键（音量键）不是触摸事件，record_case 的 getevent 状态机抓不到，必须用 @adb 直通
+# 由 runner 绕开录制与大模型直接 input keyevent 执行（project-rules §6）。
 _ADB_KEYEVENT_MAP = {
     "home": "KEYCODE_HOME",
     "back": "KEYCODE_BACK",
+    "volume_up": "KEYCODE_VOLUME_UP",
+    "volume_down": "KEYCODE_VOLUME_DOWN",
+    "volume_mute": "KEYCODE_VOLUME_MUTE",
 }
 
-# settings 类直通：屏幕旋转等物理操作用 adb 命令代替人工
+# settings 类直通：屏幕旋转、打开系统设置页等物理操作用 adb 命令代替人工
 # 每个指令对应一组按顺序执行的 `adb [-s serial] shell ...` 参数列表。
 # 旋转前先关闭自动旋转(accelerometer_rotation 0),再设置 user_rotation。
 #   user_rotation: 0=竖屏 1=横屏(逆时针90) 2=反向竖屏 3=横屏(顺时针90)
+# sound_settings: 用 `am start -a android.settings.SOUND_SETTINGS` 直通打开
+#   持久的系统「声音设置」页面。音量键弹出的迷你音量面板 3~5s 自动消失,
+#   撑不到下一步 AI 动作,故凡需在音量界面做后续操作的用例,改用本指令打开
+#   持久声音设置页再操作(project-rules §6)。
 _ADB_SHELL_SEQUENCES = {
     "rotate_portrait": [
         ["settings", "put", "system", "accelerometer_rotation", "0"],
@@ -166,6 +175,9 @@ _ADB_SHELL_SEQUENCES = {
     ],
     "rotate_auto": [  # 恢复自动旋转
         ["settings", "put", "system", "accelerometer_rotation", "1"],
+    ],
+    "sound_settings": [  # 打开持久的系统「声音设置」页
+        ["am", "start", "-a", "android.settings.SOUND_SETTINGS"],
     ],
 }
 

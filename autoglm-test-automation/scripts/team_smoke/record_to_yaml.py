@@ -211,6 +211,96 @@ def to_adb_passthrough(action: str) -> Optional[str]:
                 return cmd
     return None
 
+# ----------------------------------------------------------------------------
+# 瞬态面板模式库（音量面板等 SystemUI Dialog）—— 确定性后处理（治本规则）
+# ----------------------------------------------------------------------------
+# 背景（真机实测，systemui 音量用例）：按音量键弹出的「音量面板」是 SystemUI 的
+# 瞬态 Dialog（mCurrentFocus=ComponentSystemUIDialog），3~5s 无交互自动消失，且：
+#   - 没有可 `am start` 直达的 Activity（无法用 @adb intent 打开展开态；
+#     android.settings.SOUND_SETTINGS 打开的是「设置App→声音」页，并非该面板）；
+#   - 面板/滑块位置不固定（随机型 / 音量当前值 / 展开态浮动），坐标回放不可靠。
+# 因此这类「瞬态面板上的精细手势」无法纯 @adb 或坐标治本，而 AI 看图决策又慢于
+# 面板存活时间。确定性处理策略（保守、不误导执行端，对齐 project-rules §6/§7）：
+#   1) 物理键入口：录制抓不到音量键（非触摸事件，getevent 状态机抓不到），自动在
+#      序列最前注入 @adb:volume_up（弹出音量条、验证物理键），由 runner 直通执行；
+#   2) 面板内后续手势步：标 status=pending_review 并在断言追加提示，明确告知研发
+#      「瞬态面板 + 坐标不固定 + AI 易超时」，由研发决定真机人工 / 移出自动集。
+# 命中信号：用例 name 或任一 step 文本含下列关键词。入口指令必须 ∈
+# ADB_PASSTHROUGH_CMDS（runner 支持），否则不注入（防御）。
+_TRANSIENT_PANEL_ENTRY_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("音量", "音量条", "音量面板", "音量调节", "volume"), "@adb:volume_up"),
+)
+
+# 瞬态面板内手势步的 pending_review 提示语（追加到断言末尾，幂等不重复）。
+_TRANSIENT_PANEL_REVIEW_HINT = (
+    "（音量面板为瞬态 SystemUI 对话框、滑块位置不固定，AI 操作易超时致面板消失，"
+    "建议真机人工确认或移出自动冒烟集）"
+)
+
+# 注入入口步的断言（音量条弹出，由断言裁判看图确认物理键生效）。
+_TRANSIENT_PANEL_ENTRY_ASSERTION = "按音量键，屏幕应弹出音量调节面板（音量条）"
+
+
+def _match_transient_panel_entry(case_name: str, steps: list[dict]) -> Optional[str]:
+    """命中瞬态面板关键词时返回应注入的 @adb 入口指令，否则 None。
+
+    在 ``case_name`` + 所有 step 的 ``action``/``assertion`` 文本里做大小写不敏感
+    关键词匹配；命中且入口指令受 runner 支持（∈ ADB_PASSTHROUGH_CMDS）才返回。
+    """
+    haystack = (case_name or "").lower()
+    for s in steps:
+        haystack += " " + str(s.get("action", "")).lower()
+        haystack += " " + str(s.get("assertion", "")).lower()
+    for keywords, entry_cmd in _TRANSIENT_PANEL_ENTRY_RULES:
+        if entry_cmd not in ADB_PASSTHROUGH_CMDS:
+            continue  # 防御：仅注入 runner 支持的合法指令
+        if any(kw.lower() in haystack for kw in keywords):
+            return entry_cmd
+    return None
+
+
+def apply_transient_panel_rule(steps: list[dict], case_name: str = "") -> list[dict]:
+    """瞬态面板（音量等）确定性后处理：注入物理键入口 + 面板内步骤标 pending_review。
+
+    命中音量类关键词时：
+      1. 若序列首步不是对应 @adb 入口指令，则在最前注入（如 @adb:volume_up），
+         补上录制抓不到的物理键入口；
+      2. 其余非 @adb 手势步标 ``status=pending_review``，断言追加瞬态提示（幂等，
+         重复调用不会叠加提示），明确交研发确认。
+    未命中时原样返回（深拷贝，不影响其它用例 / 不就地修改入参）。
+
+    :param steps: :func:`_build_yaml_steps` 产出的 YAML step dict 列表。
+    :param case_name: 用例名（参与关键词命中）。
+    :returns: 处理后的新 step 列表（原列表与其元素不被修改）。
+    """
+    if not steps:
+        return list(steps)
+    entry_cmd = _match_transient_panel_entry(case_name, steps)
+    if entry_cmd is None:
+        return [dict(s) for s in steps]
+
+    new_steps = [dict(s) for s in steps]
+
+    # 1) 入口注入（首步已是该入口则不重复注入，保证幂等）。
+    first_action = str(new_steps[0].get("action", "")).strip()
+    if first_action != entry_cmd:
+        new_steps.insert(0, {
+            "action": entry_cmd,
+            "assertion": _TRANSIENT_PANEL_ENTRY_ASSERTION,
+            "timeout": STEP_TIMEOUT_ADB,
+        })
+
+    # 2) 面板内非 @adb 手势步标 pending_review + 追加提示（幂等）。
+    for s in new_steps:
+        if str(s.get("action", "")).strip() in ADB_PASSTHROUGH_CMDS:
+            continue
+        s["status"] = PENDING_REVIEW
+        assertion = str(s.get("assertion", ""))
+        if _TRANSIENT_PANEL_REVIEW_HINT not in assertion:
+            s["assertion"] = assertion + _TRANSIENT_PANEL_REVIEW_HINT
+    return new_steps
+
+
 # Run_Dir 关键文件清单（缺任一即视为缺文件 → 退出码 3，R6.1）。
 _REQUIRED_RUN_DIR_FILES = ("operation_sequences.json", "fingerprints.json")
 _REQUIRED_RUN_DIR_DIRS = ("screenshots",)
@@ -619,6 +709,9 @@ def build_case_yaml(
 
     # ---- 名称 / 模块 / 优先级 / level ----
     case_name = (args.name or "").strip() or Path(args.run_dirs[0]).name
+    # ---- 瞬态面板确定性后处理（音量等 SystemUI Dialog）：注入物理键入口 +
+    #      面板内手势步标 pending_review（详见 apply_transient_panel_rule）----
+    yaml_steps = apply_transient_panel_rule(yaml_steps, case_name)
     module = (args.module or "").strip()
     prio = (args.priority or DEFAULT_PRIORITY).strip().upper()
     level = priority_to_level(prio)
@@ -721,6 +814,8 @@ def build_case_yaml_with_branches(
         label = (fp.brand_os if fp is not None else "") or "unknown"
         resolution = (getattr(fp, "resolution", "unknown") if fp is not None else "unknown") or "unknown"
         yaml_steps, probe_steps = _build_yaml_steps(steps, ops, resolution)
+        # 瞬态面板确定性后处理（与单 run-dir 路径一致；各平台分支独立应用）。
+        yaml_steps = apply_transient_panel_rule(yaml_steps, case_name)
         ai_steps_by_label[label] = yaml_steps
         probe_steps_by_label[label] = probe_steps
 
@@ -823,6 +918,28 @@ def default_output_path(args: argparse.Namespace, run_dir: Path) -> Path:
 # ============================================================================
 
 
+def _fallback_retry_hint(steps, run_dir) -> str:
+    """有坐标级降级步时，生成"建议重试 AI 反推"提示文案；无降级返回空串。
+
+    降级（``label_source != "ai"``）多由限流(rate_limit)/超时(timeout)/模型偶发畸形
+    JSON(json_parse_error) 等**瞬时**失败引起，对同一 run-dir 重跑反推（覆盖产物、无需
+    重录）大概率即可恢复。提示里列出降级步序号与失败原因，便于研发判断。
+    """
+    degraded = [
+        (i + 1, getattr(s, "failed_reason", None))
+        for i, s in enumerate(steps)
+        if getattr(s, "label_source", "") != "ai"
+    ]
+    if not degraded:
+        return ""
+    detail = "、".join(f"第{n}步({reason or '未知'})" for n, reason in degraded)
+    return (
+        f"  ⚠ {len(degraded)} 步为坐标级降级(pending_review)：{detail}\n"
+        f"  ↻ 这些多为限流/超时/JSON 抖动等瞬时失败，建议直接对该 run-dir 重试 AI 反推"
+        f"（覆盖产物、无需重录）：{run_dir}"
+    )
+
+
 def _orchestrate_single(args: argparse.Namespace, reverser: VisionAIReverser) -> int:
     """单 run-dir 反推编排：reverse → build_case_yaml → dump_yaml → validate_suite。"""
     run_dir = Path(args.run_dirs[0])
@@ -843,6 +960,10 @@ def _orchestrate_single(args: argparse.Namespace, reverser: VisionAIReverser) ->
         f"调用明细见 {Path(run_dir) / 'ai_calls.json'}",
         flush=True,
     )
+    # 有坐标级降级时，直接提示研发重试 AI 反推（限流/超时/JSON 抖动多为瞬时，重跑大概率恢复）。
+    hint = _fallback_retry_hint(steps, run_dir)
+    if hint:
+        print(hint, flush=True)
 
     errors = validate_yaml(out_path)
     if errors:

@@ -493,6 +493,10 @@ class EventCapture:
         self._operations: list[Operation] = []  # 已结算并产出的操作（按序）
         self._conn_error: Optional[Exception] = None  # R1.7 采集中断连错误
         self._stopped = False
+        # 用户主动结束（Ctrl+C）标志。区分「用户停止时控制台 Ctrl+C 顺带杀掉了
+        # getevent 子进程」（正常收尾，非断连）与「设备真断连导致 getevent 自行退出」。
+        # 不置该标志时，子进程退出会被误判为 adb 断连（每次正常录制结束都误报）。
+        self._user_stop = False
 
     # ---- 纯解析逻辑（可独立测试 / PBT 注入）----------------------------------
 
@@ -708,6 +712,16 @@ class EventCapture:
         """
         return self.parse_stream(self._buffer, self._profile)
 
+    def request_stop(self) -> None:
+        """标记「用户主动结束」（供 Ctrl+C 信号处理器在调用 :meth:`stop` 前调用）。
+
+        置位后，``poll`` / ``stop`` 即知本次采集结束是用户发起的：此时控制台 Ctrl+C
+        顺带杀掉 getevent 子进程属**正常收尾**，不再误判为 adb 断连（R1.7 仅针对录制中
+        途设备真断连）。不调用本方法时，子进程退出一律按断连处理（保持原兜底语义）。
+        """
+        self._user_stop = True
+        self._stopped = True
+
     def poll(self) -> Iterator[Operation]:
         """流式产出自上次 poll 以来新结算（已抬手）的操作（R1.4 按序）。
 
@@ -728,7 +742,7 @@ class EventCapture:
         # 流意外结束且非主动 stop → 判定为采集中断连（R1.7）。
         # 区分「stdout 暂时无更多行」与「采集进程已退出」：真机 getevent 仅在
         # adb 断连时退出，故以进程已退出（poll 非 None）为断连信号。
-        if ended and not self._stopped and self._conn_error is None:
+        if ended and not self._stopped and not self._user_stop and self._conn_error is None:
             proc_exited = False
             if self._proc is not None:
                 try:
@@ -752,11 +766,12 @@ class EventCapture:
         # 主动终止采集子进程（getevent 不会自行结束）。
         if self._proc is not None:
             # 终止前若进程已自行退出（getevent 因 adb 断连而结束），判定为断连（R1.7）。
+            # 但「用户 Ctrl+C 结束」时控制台信号会顺带杀掉子进程，属正常收尾，不算断连。
             try:
                 exited = self._proc.poll() is not None
             except Exception:  # noqa: BLE001
                 exited = False
-            if exited and self._conn_error is None:
+            if exited and not self._user_stop and self._conn_error is None:
                 self._conn_error = DeviceConnectionError(
                     f"采集过程中目标设备 adb 连接中断（设备序列号: {self._serial}）"
                 )
@@ -922,6 +937,7 @@ class UIResolver:
 # Initial_Screenshot 文件名固定（与 PoC `_poc_record_screencap.py` 一致）：
 # 录制开始、第一次操作之前抓取，作为 op_1 的 prev_frame（R1.2）。
 INITIAL_SCREENSHOT_NAME = "op_000_initial.png"
+
 
 # PNG 文件魔术字节（screencap 返回内容须以此开头方视为有效截图）。
 _PNG_MAGIC = b"\x89PNG"
@@ -1093,6 +1109,10 @@ class ScreencapCollector:
 
         def _on_sigint(_signum, _frame):  # noqa: ANN001
             stop["flag"] = True
+            # 标记用户主动结束：Ctrl+C 顺带杀掉 getevent 子进程属正常收尾，
+            # 不应被 stop/poll 误判为 adb 断连（修复每次录制结束都误报断连）。
+            if hasattr(capture, "request_stop"):
+                capture.request_stop()
 
         try:
             previous_handler = _signal.getsignal(_signal.SIGINT)
@@ -1114,6 +1134,8 @@ class ScreencapCollector:
                     _time.sleep(0.05)
         except KeyboardInterrupt:  # 保险 (3)：handler 未生效时兜底
             stop["flag"] = True
+            if hasattr(capture, "request_stop"):
+                capture.request_stop()  # 同样标记用户主动结束，避免误报断连
         finally:  # 保险 (2)：stop + 落盘临界区无条件执行
             sequence = capture.stop()
             sequence.fingerprint = fingerprint  # R5.2 关联指纹
@@ -1439,6 +1461,9 @@ ADB_PASSTHROUGH_CMDS: frozenset[str] = frozenset(
         "@adb:home",
         "@adb:back",
         "@adb:edit_mode",
+        "@adb:volume_up",
+        "@adb:volume_down",
+        "@adb:volume_mute",
         "@adb:rotate_landscape",
         "@adb:rotate_portrait",
         "@adb:rotate_auto",
@@ -2147,6 +2172,10 @@ def _default_recorder(
 
     if stop:
         print(f"\n  ● 收到结束信号，停止录制（已记录 {op_count} 个操作）。")
+    # 标记用户主动结束：到这里说明录制由 Ctrl+C 结束，子进程被控制台信号顺带杀掉
+    # 属正常收尾，避免 capture.stop() 把它误判为 adb 断连（真断连已在 poll 阶段捕获）。
+    if hasattr(capture, "request_stop"):
+        capture.request_stop()
     return capture.stop()
 
 

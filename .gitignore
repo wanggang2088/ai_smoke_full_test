@@ -1,0 +1,27 @@
+# ===== Python 编译/缓存产物 =====
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+
+# ===== 环境与密钥（务必不要入仓）=====
+.env
+
+# ===== 录制 / 执行中间产物（仓库只入最终 cases.yaml）=====
+_record_runs/
+_poc_runs/
+test_results/
+**/screenshots/
+**/screenshots_marked/
+**/ai_calls.json
+**/operation_sequences.json
+**/fingerprints.json
+**/_run.log
+
+# ===== 例外：始终保留最终用例文件 =====
+!**/smoke_cases/**/cases.yaml
+!**/smoke/cases.yaml

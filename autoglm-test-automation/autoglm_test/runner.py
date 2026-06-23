@@ -179,6 +179,9 @@ _ADB_SHELL_SEQUENCES = {
     "sound_settings": [  # 打开持久的系统「声音设置」页
         ["am", "start", "-a", "android.settings.SOUND_SETTINGS"],
     ],
+    "settings": [  # 打开系统「设置」主页（绕开 AI Launch 应用名中英文不匹配）
+        ["am", "start", "-a", "android.settings.SETTINGS"],
+    ],
 }
 
 # 整机类直通：@adb:reboot（重启也是物理操作，用 adb 代替）

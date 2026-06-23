@@ -259,6 +259,510 @@ def _match_transient_panel_entry(case_name: str, steps: list[dict]) -> Optional[
     return None
 
 
+def detect_exploratory_pattern(
+    steps: list[dict], case_name: str = ""
+) -> bool:
+    """检测用例是否包含探索式操作（需 exec_mode: agent）。
+
+    判据（命中任一即返回 True）：
+      1. 连续 2+ 步 action 相同（典型：录制时反复滑动找元素）
+      2. action/assertion 含探索关键词（"查找" "浏览" "找到" "搜索" "寻找" "定位"）
+      3. case_name 含探索关键词
+
+    :param steps: 步骤列表（action/assertion 已为字符串）
+    :param case_name: 用例名（可选，空串视作无效）
+    :returns: True=探索式（应标 agent），False=固定路径（保持 replay）
+    """
+    探索关键词 = {"查找", "浏览", "找到", "搜索", "寻找", "定位", "探索"}
+
+    # 判据1：连续重复 action（>=2 次连续相同视作试错滑动）
+    for i in range(len(steps) - 1):
+        curr_act = (steps[i].get("action") or "").strip()
+        next_act = (steps[i + 1].get("action") or "").strip()
+        if curr_act and curr_act == next_act:
+            return True
+
+    # 判据2/3：关键词匹配（case_name + 所有步骤 action/assertion）
+    all_text = case_name + " "
+    for st in steps:
+        all_text += (st.get("action") or "") + " " + (st.get("assertion") or "")
+
+    return any(kw in all_text for kw in 探索关键词)
+
+
+def dedupe_consecutive_taps(steps: list[dict]) -> list[dict]:
+    """去除连续重复的点击步骤（同一目标元素被AI识别两遍）。
+
+    场景：AI 第 N 次识别时屏幕已停留在目标页，但仍把当前步骤识别为
+    「点击进入目标页」（沿用上一步标签），导致 op_N 与 op_(N+1) action
+    高度相似（同一关键词+点击/进入）。例如：
+      op_7: 点击 "Display Size" 选项，进入显示尺寸设置页面
+      op_8: 点击"Display Size"设置选项，进入显示大小设置页面，页面展示...
+    实际录制只点了一次 Display Size，op_8 应被视为 op_9（点击 OK）的
+    误识别 → 仅保留 op_7。
+
+    判定规则（保守，仅去 AI "同名但实际场景不同"的误识别，避免误删合法连续点击）：
+      - 两步均为 tap/点击 操作；
+      - 提取出的"点击目标"完全相同（去标点/空格后字符串相等）；
+      - **且** 两步的 assertion 显著不同（前 8 个字符不同），表明屏幕已切换
+        但 AI 仍沿用上一步标签 → 真实是误识别。如果 assertion 也完全相同，
+        说明确实是合法的两次独立点击（如开关 toggle），保留。
+      - 仅保留第一次。
+
+    :param steps: 原始步骤列表
+    :returns: 去重后的步骤列表（深拷贝，不就地修改入参）
+    """
+    if len(steps) < 2:
+        return [dict(s) for s in steps]
+
+    点击动词 = ("点击", "tap", "click", "Tap", "Click")
+    result: list[dict] = []
+    for step in steps:
+        if not result:
+            result.append(dict(step))
+            continue
+        prev = result[-1]
+        prev_act = (prev.get("action") or "").strip()
+        curr_act = (step.get("action") or "").strip()
+        # 都必须是点击操作才进入去重判定
+        prev_is_tap = any(v in prev_act for v in 点击动词)
+        curr_is_tap = any(v in curr_act for v in 点击动词)
+        if prev_is_tap and curr_is_tap:
+            prev_target = _extract_tap_target_normalized(prev_act)
+            curr_target = _extract_tap_target_normalized(curr_act)
+            if prev_target and curr_target and prev_target == curr_target:
+                # 二次校验：assertion 必须显著不同才算"AI同名误识别"。
+                # 如果 assertion 也相同/相似，说明是合法的连续两次点击同一目标
+                # （如开关 toggle / 测试 fixture），保留两步。
+                prev_assertion = (prev.get("assertion") or "").strip()
+                curr_assertion = (step.get("assertion") or "").strip()
+                prev_prefix = prev_assertion[:8]
+                curr_prefix = curr_assertion[:8]
+                if prev_prefix and curr_prefix and prev_prefix != curr_prefix:
+                    # 同目标但 assertion 显著不同 → AI 误识别 → 跳过当前
+                    continue
+        result.append(dict(step))
+    return result
+
+
+def _extract_tap_target_normalized(action: str) -> str:
+    """从点击 action 提取归一化的目标元素名（去引号/空格/大小写）。
+
+    用于 dedupe_consecutive_taps 比较两步是否点同一元素。
+    """
+    # 优先取引号内内容
+    for pat in (r"「([^」]+)」", r"“([^”]+)”", r'"([^"]+)"', r"'([^']+)'"):
+        m = re.search(pat, action)
+        if m and m.group(1).strip():
+            return m.group(1).strip().replace(" ", "").lower()
+    # 退化为「点击/click/tap」之后的核心短语
+    target = action
+    for verb in ("点击", "click", "tap", "Click", "Tap"):
+        if verb in target:
+            target = target.split(verb, 1)[1]
+            break
+    target = target.strip(' 　"\'"”「』')
+    # 不在空格处截断，避免"Display Size"被截成"Display"
+    for stop in ("选项", "按钮", "进入", "，", ",", "、", "（", "("):
+        if stop in target:
+            target = target.split(stop)[0].strip()
+            break
+    return target.replace(" ", "").lower()
+
+
+def merge_consecutive_swipes(
+    steps: list[dict], case_name: str = ""
+) -> list[dict]:
+    """合并连续重复的滑动步骤为单步「滑动查找XXX」（方案B-步骤1）。
+
+    合并规则：
+      1. 检测连续 3+ 个相同方向滑动（action 含"向上滑动"/"向下滑动"等）
+      2. 合并为 1 步，action 改为「滑动查找...」，保留最后一步的 assertion
+      3. timeout 累加（保证总时长不变）
+      4. 非连续或<3次不合并
+
+    :param steps: 原始步骤列表
+    :param case_name: 用例名（用于生成合并后的 action 描述）
+    :returns: 合并后的步骤列表
+    """
+    if len(steps) < 3:
+        return steps
+
+    result: list[dict] = []
+    i = 0
+    while i < len(steps):
+        curr = steps[i]
+        curr_action = (curr.get("action") or "").strip()
+
+        # 【修复BUG】如果是点击步骤,直接添加,不参与合并
+        if "点击" in curr_action or "tap" in curr_action.lower() or "click" in curr_action.lower():
+            result.append(curr)
+            i += 1
+            continue
+
+        # 检测是否为滑动操作（关键词：「滑动」且含方向）
+        # 对 action 做空格规范化，避免 AI 偶发返回「滑 动」时漏识别。
+        if "滑动" not in curr_action.replace(" ", "").replace("　", ""):
+            result.append(curr)
+            i += 1
+            continue
+
+        # 向前扫描连续相同滑动
+        consecutive_count = 1
+        j = i + 1
+        while j < len(steps):
+            next_action = (steps[j].get("action") or "").strip()
+            # 精确匹配：去除尾部说明后比较核心部分（「向上滑动」部分必须一致）
+            if _extract_swipe_direction(next_action) == _extract_swipe_direction(curr_action):
+                consecutive_count += 1
+                j += 1
+            else:
+                break
+
+        # 如果连续次数 >= 3，执行合并
+        if consecutive_count >= 3:
+            last_step = steps[j - 1]  # 最后一步（含目标 assertion）
+            total_timeout = sum(
+                steps[k].get("timeout", 90) for k in range(i, j)
+            )
+
+            # 提取目标描述：优先取"紧随其后的点击步骤"的目标名(术语天然一致),
+            # 因为连续滑动就是为了找到下一步要点击的元素。降级到 assertion 提取。
+            target_desc = _extract_target_from_next_tap(steps, j)
+            if not target_desc:
+                target_desc = _extract_target_from_assertion(
+                    last_step.get("assertion") or "", case_name
+                )
+
+            # 生成更自然的 action / assertion（对齐老AI风格，避免畸形引号）
+            merged_action = f"向上滑动浏览选项，找到「{target_desc}」"
+            simplified_assertion = f"「{target_desc}」选项已显示在屏幕上"
+
+            merged_step = {
+                "action": merged_action,
+                "assertion": simplified_assertion,
+                "timeout": total_timeout,
+            }
+            # 保留最后一步的其他字段（如 status）
+            if "status" in last_step:
+                merged_step["status"] = last_step["status"]
+
+            result.append(merged_step)
+            i = j  # 跳过已合并的步骤
+        else:
+            result.append(curr)
+            i += 1
+
+    return result
+
+
+def _extract_swipe_direction(action: str) -> str:
+    """提取滑动方向核心部分（如「向上滑动」）。
+
+    对action做空格规范化后再匹配。AI偶发返回「向 上 滑 动」（每字间夹空格），
+    若不归一化会导致连续滑动合并失败（详见 cases.yaml op_4 案例）。
+    """
+    normalized = action.replace(" ", "").replace("　", "")
+    for direction in ["向上滑动", "向下滑动", "向左滑动", "向右滑动"]:
+        if direction in normalized:
+            return direction
+    return action  # 非标准滑动，返回全文
+
+
+def _extract_target_from_next_tap(steps: list[dict], tap_idx: int) -> str:
+    """从"连续滑动后的点击步骤"提取目标元素名，保证滑动查找与点击术语一致。
+
+    连续向上/下滑动通常是为了找到紧随其后要点击的目标元素（如「Display Size」）。
+    直接复用该点击步的元素名，可避免滑动步用中文「显示大小」、点击步用英文
+    「Display Size」的术语不一致问题。
+
+    提取优先级：
+      1. 点击 action 中引号内的内容（「」/""/''/""）
+      2. 「点击/click/tap」与「选项/按钮/进入」之间的核心短语
+    若 tap_idx 越界、该步非点击、或提取失败 → 返回空串（由调用方降级到 assertion）。
+
+    :param steps: 完整步骤列表
+    :param tap_idx: 连续滑动结束后的下一步下标（预期为点击步）
+    :returns: 目标元素名（≤20字）或空串
+    """
+    if tap_idx >= len(steps):
+        return ""
+    action = (steps[tap_idx].get("action") or "").strip()
+    # 必须是点击步才取（滑动/其他动作不取）
+    if not ("点击" in action or "tap" in action.lower() or "click" in action.lower()):
+        return ""
+
+    # 优先级1：引号内内容（最干净）
+    for pat in (r"「([^」]+)」", r"“([^”]+)”", r'"([^"]+)"', r"'([^']+)'"):
+        m = re.search(pat, action)
+        if m and m.group(1).strip():
+            return m.group(1).strip()[:20]
+
+    # 优先级2：「点击/click/tap」之后、「选项/按钮/进入/，」之前的核心短语
+    target = action
+    for verb in ("点击", "click", "tap", "Click", "Tap"):
+        if verb in target:
+            target = target.split(verb, 1)[1]
+            break
+    target = target.strip(' 　"\'"”「』')
+    # 截断到第一个结构性词/标点之前(注意:不在此处用空格切，
+    # 否则会把"Display Size"截成"Display")
+    for stop in ("选项", "按钮", "进入", "，", ",", "、", "（", "("):
+        if stop in target:
+            target = target.split(stop)[0].strip()
+            break
+    target = target.strip(' 　,，。、"\'"”「」')
+    return target[:20] if target else ""
+
+
+def _extract_target_from_assertion(assertion: str, case_name: str) -> str:
+    """从 assertion 或 case_name 提取查找目标描述。
+
+    提取优先级：
+      1. 引号内的内容（支持中文「」“”、英文""''），取第一个引号对
+      2. 「显示/展示/出现/找到」等关键词后的核心短语（清理噪声）
+      3. 降级到 case_name 前缀
+    """
+    import re
+
+    # 优先级1：提取第一个引号对内的内容（最干净、最可靠）
+    # 支持：中文「」、中文""、英文 "" 和 ''
+    quote_patterns = [
+        r"「([^」]+)」",      # 中文方括号
+        r"“([^”]+)”",        # 中文双引号
+        r'"([^"]+)"',        # 英文双引号
+        r"'([^']+)'",        # 英文单引号
+    ]
+    for pat in quote_patterns:
+        m = re.search(pat, assertion)
+        if m:
+            target = m.group(1).strip()
+            if target:
+                return target[:20]
+
+    # 优先级2：从关键词后提取核心短语
+    for keyword in ["显示出", "显示", "展示", "出现", "找到"]:
+        if keyword in assertion:
+            idx = assertion.index(keyword) + len(keyword)
+            target = assertion[idx:].strip()
+            if target:
+                # 清理首尾噪声词与标点
+                target = target.lstrip(' 　"\'"”「』')
+                for noise in ["了", "成功", "页面", "界面", "分区", "选项"]:
+                    target = target.replace(noise, "")
+                target = target.strip(' 　,，。、"\'"”「」')
+                # 截断到第一个分隔符（及/和/与/，）之前
+                for sep in ["及", "和", "与", "，", ",", "、"]:
+                    if sep in target:
+                        target = target.split(sep)[0].strip()
+                        break
+                if target:
+                    return target[:20]
+
+    # 优先级3：降级到 case_name 前缀
+    for prefix in ["显示大小", "设置", "测试"]:
+        if prefix in case_name:
+            return prefix
+
+    return "目标选项"
+
+
+def filter_noise_steps(
+    steps: list[dict], case_name: str = ""
+) -> list[dict]:
+    """过滤噪声步骤（方案B-步骤2）：录制时误操作的无关步骤。
+
+    噪声判定规则（保守边界，避免误删导航类点击）：
+      1. action 含「亮度/音量/截图/通知/下拉」噪声关键词，**且为非点击操作**
+         （滑动/拖拽手势），且 case_name 不含该关键词 → 噪声。
+         排除点击：进入「Display & Brightness」「亮度调节」入口的 tap 是合法导航，
+         不应被吞。
+      2. action 含「返回」「退出」但非最后一步 → 可能是误操作。
+
+    :param steps: 原始步骤列表
+    :param case_name: 用例名（用于判断是否相关）
+    :returns: 过滤后的步骤列表
+    """
+    噪声关键词 = {"亮度", "音量", "截图", "通知", "下拉"}
+    # 点击/导航类动词：命中即视为合法导航步，不参与噪声判定
+    点击动词 = ("点击", "tap", "click", "Tap", "Click", "选择", "打开", "进入")
+    result: list[dict] = []
+
+    for i, step in enumerate(steps):
+        action = (step.get("action") or "").strip()
+
+        # 规则1：action 含噪声关键词 + 非点击操作 + case_name 不含 → 噪声
+        if any(kw in action for kw in 噪声关键词):
+            is_tap_action = any(verb in action for verb in 点击动词)
+            if not is_tap_action and not any(kw in case_name for kw in 噪声关键词):
+                # 噪声步骤（手势误触亮度/音量条等），跳过
+                continue
+
+        # 规则2：中途的「返回」「退出」（非最后一步）→ 可能噪声
+        if i < len(steps) - 1:  # 非最后一步
+            if any(kw in action for kw in ["返回", "退出", "关闭"]):
+                # 噪声步骤，跳过
+                continue
+
+        result.append(step)
+
+    return result
+
+
+def enhance_last_step_business_verification(
+    steps: list[dict], case_name: str = ""
+) -> list[dict]:
+    """增强最后一步的业务验证（方案B-步骤6）：确保最后一步验证用例的核心业务目标。
+
+    背景问题（参考 cases_old.yaml vs cases.yaml 对比分析）：
+      - 老AI推导最后一步："在设置界面下方的导航条位置进行向上滑动回到桌面" → "桌面图标和字体都变小"
+      - 新版本最后一步："在桌面应用列表向上滑动" → "应用列表向上滚动..."
+      - 问题：新版本丢失了业务目标验证（超小模式是否生效）
+
+    核心原则：
+      1. 识别"回桌面"意图：最后一步的 action 含"回桌面/返回桌面/导航条/底部上滑"
+      2. 业务目标追踪：从 case_name 提取核心业务目标（如"超小模式/显示大小/深色模式"）
+      3. 重写 assertion：从"操作过程描述"改为"业务结果验证"
+
+    :param steps: 原始步骤列表
+    :param case_name: 用例名（提取业务目标）
+    :returns: 最后一步增强后的步骤列表
+    """
+    if not steps or len(steps) == 0:
+        return steps
+
+    result = [dict(s) for s in steps]  # 深拷贝，不修改原列表
+    last_step = result[-1]
+    last_action = (last_step.get("action") or "").strip()
+    last_assertion = (last_step.get("assertion") or "").strip()
+
+    # 判定1：是否为"回桌面"或"最后滑动"终结性动作(2026-06-22扩展)
+    回桌面关键词 = {
+        "回桌面", "返回桌面", "回到桌面", "返回主屏", "回主屏幕",
+        "导航条", "底部上滑", "屏幕底部向上", "从底部向上滑动",
+        "@adb:home"  # 直通指令也需要业务验证
+    }
+    is_return_home = any(kw in last_action for kw in 回桌面关键词)
+    
+    # 扩展判定: 最后一步是滑动 + case_name含业务目标 → 也需要业务验证
+    # 场景: 设置类用例最后滑动回桌面但AI识别为"app drawer滑动"
+    is_last_swipe = any(kw in last_action for kw in ["滑动", "swipe", "滚动"])
+    has_business_goal = bool(_extract_business_goal(case_name, steps))
+
+    # 判定2：assertion 是否已经是业务验证（组合关键词判断 - 方案A）
+    # 必须同时包含"目标对象"和"效果变化"才算业务验证,避免误判
+    业务验证模式 = [
+        # (目标对象, 必须同时包含的效果词)
+        ("图标", ["变小", "变大", "缩小", "放大", "样式", "尺寸"]),
+        ("字体", ["变小", "变大", "缩小", "放大", "尺寸"]),
+        ("布局", ["变化", "调整", "切换", "改变"]),
+        ("显示", ["变化", "调整", "模式", "切换", "改变"]),
+    ]
+    
+    # 单独出现即为业务验证的明确关键词
+    明确业务关键词 = {
+        "超小模式", "mini mode", "迷你模式", "显示大小", "display size",
+        "字体大小", "font size", "缩放", "zoom",
+        "深色模式", "dark mode", "浅色模式", "light mode", "主题", "theme",
+        "壁纸", "wallpaper", "动态效果", "动画",
+        "自动亮度", "护眼模式", "夜间模式", "省电模式", "飞行模式",
+        "蓝牙", "wifi", "定位", "位置", "数据流量",
+    }
+
+    # 检查组合模式（目标 + 效果）
+    已有业务验证 = False
+    for 目标, 效果词列表 in 业务验证模式:
+        if 目标 in last_assertion:
+            if any(效果 in last_assertion for 效果 in 效果词列表):
+                已有业务验证 = True
+                break
+    
+    # 或者包含明确业务关键词
+    if not 已有业务验证:
+        已有业务验证 = any(kw in last_assertion for kw in 明确业务关键词)
+
+    # 触发条件: (回桌面 OR 最后滑动+有业务目标) AND 未有业务验证
+    should_enhance = (is_return_home or (is_last_swipe and has_business_goal)) and not 已有业务验证
+    
+    if not should_enhance:
+        return result
+
+    # 提取业务目标（从 case_name 或前序步骤的关键操作）
+    business_goal = _extract_business_goal(case_name, steps)
+    
+    if business_goal:
+        # 重写 assertion 为业务验证
+        enhanced_assertion = f"桌面显示已应用{business_goal}效果，相关UI元素（图标/字体/布局）已按预期变化"
+        result[-1]["assertion"] = enhanced_assertion
+        # 同时改写 action：当 AI 把"回桌面验证"误识别为 app drawer 滑动等场景时，
+        # 改用 @adb:home 直通指令(由 runner 绕开大模型直接执行 home 键)，避免误执行。
+        # 仅在 is_last_swipe + has_business_goal 触发分支重写;is_return_home 已是
+        # 准确语义,保持原样。
+        if is_last_swipe and has_business_goal and not is_return_home:
+            result[-1]["action"] = "@adb:home"
+            # 调整 timeout 到 @adb 直通指令的标准值(15s,见 STEP_TIMEOUT_ADB)
+            result[-1]["timeout"] = STEP_TIMEOUT_ADB
+
+    return result
+
+
+def _extract_business_goal(case_name: str, steps: list[dict]) -> str:
+    """从用例名和步骤序列提取核心业务目标。
+
+    优先级：
+      1. case_name 直接命中业务目标关键词
+      2. 步骤中的"开启/启用/切换"动作后的目标
+      3. 降级：返回空串（不强行修改）
+
+    :returns: 业务目标描述（如"超小模式"/"深色主题"），空串表示未识别
+    """
+    # 业务目标关键词映射（原始词 → 标准描述）
+    目标映射 = {
+        # 显示模式
+        "超小模式": "超小模式",
+        "mini mode": "超小模式",
+        "迷你模式": "超小模式",
+        "显示大小": "显示大小调整",
+        "display size": "显示大小调整",
+        "字体大小": "字体大小调整",
+        # 主题外观
+        "深色模式": "深色模式",
+        "dark mode": "深色模式",
+        "浅色模式": "浅色模式",
+        "light mode": "浅色模式",
+        "壁纸": "壁纸设置",
+        "主题": "主题设置",
+        # 功能开关
+        "自动亮度": "自动亮度",
+        "护眼模式": "护眼模式",
+        "夜间模式": "夜间模式",
+        "省电模式": "省电模式",
+        "飞行模式": "飞行模式",
+    }
+
+    # 1. 从 case_name 提取（大小写不敏感）
+    case_lower = case_name.lower()
+    for keyword, standard_name in 目标映射.items():
+        if keyword.lower() in case_lower:
+            return standard_name
+
+    # 2. 从步骤中"开启/启用/选择"动作提取
+    开启动作关键词 = {"开启", "启用", "选择", "切换", "打开", "确定", "确认"}
+    for step in steps:
+        action = (step.get("action") or "").strip()
+        action_lower = action.lower()
+        
+        # 检查是否为开启动作
+        if any(kw in action for kw in 开启动作关键词):
+            # 在该 action 中查找业务目标
+            for keyword, standard_name in 目标映射.items():
+                if keyword.lower() in action_lower:
+                    return standard_name
+
+    # 3. 降级：未识别，返回空串
+    return ""
+
+
 def apply_transient_panel_rule(steps: list[dict], case_name: str = "") -> list[dict]:
     """瞬态面板（音量等）确定性后处理：注入物理键入口 + 面板内步骤标 pending_review。
 
@@ -712,6 +1216,14 @@ def build_case_yaml(
     # ---- 瞬态面板确定性后处理（音量等 SystemUI Dialog）：注入物理键入口 +
     #      面板内手势步标 pending_review（详见 apply_transient_panel_rule）----
     yaml_steps = apply_transient_panel_rule(yaml_steps, case_name)
+    # ---- 连续重复点击去重(2026-06-22新增):AI偶发把同一元素识别两次 ----
+    yaml_steps = dedupe_consecutive_taps(yaml_steps)
+    # ---- 连续滑动合并（方案B-步骤1）：连续3+次相同滑动 → 合并为「滑动查找XXX」----
+    yaml_steps = merge_consecutive_swipes(yaml_steps, case_name)
+    # ---- 噪声步骤过滤（方案B-步骤2）：删除录制时的误操作（亮度/音量/截图等）----
+    yaml_steps = filter_noise_steps(yaml_steps, case_name)
+    # ---- 最后一步业务验证增强（方案B-步骤6）：回桌面步骤自动补充业务目标验证----
+    yaml_steps = enhance_last_step_business_verification(yaml_steps, case_name)
     module = (args.module or "").strip()
     prio = (args.priority or DEFAULT_PRIORITY).strip().upper()
     level = priority_to_level(prio)
@@ -748,8 +1260,8 @@ def build_case_yaml(
         "device": device,
         "priority": prio,
         "status": PENDING_REVIEW,
-        # 录制反推用例走逐步回放执行（runner 每步只让 agent 做一个原子动作，不自治多步）。
-        "exec_mode": "replay",
+        # 录制反推用例默认 replay；探索式操作（连续重复滑动/关键词命中）自动改 agent。
+        "exec_mode": "agent" if detect_exploratory_pattern(yaml_steps, case_name) else "replay",
         # 幂等回放开关（默认关闭）。幂等前置检查对 toggle/单选项有用，但会误判导航类
         # 步骤（看到目标页入口按钮就以为"已在目标页"）从而错跳导航导致连锁失败，
         # 故默认关。确有 toggle 残留态需求时，手动把对应用例改为 true（详见 runner._precheck_idempotent）。
@@ -806,7 +1318,7 @@ def build_case_yaml_with_branches(
     module = (args.module or "").strip()
     prio = (args.priority or DEFAULT_PRIORITY).strip().upper()
 
-    # 1) 各平台 AIStepResult → YAML step（保留本平台 AI 文案不归一化，R5.3）。
+    # 1) 各平台 AIStepResult → YAML step（保留本平台 AI 文案不归一化，R5.3）。  
     #    按 brand_os(label) 归集；同 label 多次录制后录覆盖先录（与 merger 一致）。
     ai_steps_by_label: dict[str, list[dict]] = {}
     probe_steps_by_label: dict[str, list[dict]] = {}
@@ -816,6 +1328,14 @@ def build_case_yaml_with_branches(
         yaml_steps, probe_steps = _build_yaml_steps(steps, ops, resolution)
         # 瞬态面板确定性后处理（与单 run-dir 路径一致；各平台分支独立应用）。
         yaml_steps = apply_transient_panel_rule(yaml_steps, case_name)
+        # 连续重复点击去重（与单 run-dir 路径一致；2026-06-22）。
+        yaml_steps = dedupe_consecutive_taps(yaml_steps)
+        # 连续滑动合并（与单 run-dir 路径一致；方案B-步骤1）。
+        yaml_steps = merge_consecutive_swipes(yaml_steps, case_name)
+        # 噪声步骤过滤（方案B-步骤2）。
+        yaml_steps = filter_noise_steps(yaml_steps, case_name)
+        # 最后一步业务验证增强（方案B-步骤6）。
+        yaml_steps = enhance_last_step_business_verification(yaml_steps, case_name)
         ai_steps_by_label[label] = yaml_steps
         probe_steps_by_label[label] = probe_steps
 
@@ -841,8 +1361,10 @@ def build_case_yaml_with_branches(
         priority=prio,
         tags=_merge_tags(module),
     )
-    # 录制反推用例走逐步回放执行（与单 run-dir 路径一致）。
-    case["exec_mode"] = "replay"
+    # 录制反推用例默认 replay；探索式（连续重复滑动/关键词）自动改 agent（R5.2）。
+    # 用 main_steps（主分支 steps，已完成 @adb 替换）做探索检测（与单平台版逻辑一致）。
+    main_steps = case.get("steps") or []
+    case["exec_mode"] = "agent" if detect_exploratory_pattern(main_steps, case_name) else "replay"
     # 幂等回放默认关闭（与单 run-dir 路径一致；会误跳导航步骤，按需手动改 true）。
     case["idempotent_replay"] = False
 

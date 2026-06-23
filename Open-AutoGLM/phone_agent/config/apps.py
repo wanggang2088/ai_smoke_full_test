@@ -73,6 +73,8 @@ APP_PACKAGES: dict[str, str] = {
     "Android  System Settings": "com.android.settings",
     "Android-System-Settings": "com.android.settings",
     "Settings": "com.android.settings",
+    "系统设置": "com.android.settings",
+    "设置": "com.android.settings",
     "AudioRecorder": "com.android.soundrecorder",
     "audiorecorder": "com.android.soundrecorder",
     "Bluecoins": "com.rammigsoftware.bluecoins",

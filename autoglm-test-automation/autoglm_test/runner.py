@@ -452,6 +452,7 @@ class TestRunner:
                 step.assertion
                 and status == StepStatus.PASSED
                 and self.assertion_checker
+                and not step.action.startswith(ADB_SHORTCUT_PREFIX)
             ):
                 latest = (
                     self.screenshot_manager.get_latest()
@@ -656,15 +657,18 @@ class TestRunner:
     def _run_adb_shortcut(self, action: str, timeout: int) -> int:
         """处理 @adb: 开头的快捷指令，跳过 PhoneAgent。
 
-        支持三类:
+        支持六类:
           - keyevent : @adb:home / @adb:back
           - shell 序列(屏幕旋转等物理操作): @adb:rotate_landscape / @adb:rotate_portrait / @adb:rotate_auto
           - 整机重启: @adb:reboot
+          - 桌面编辑模式: @adb:edit_mode
+          - 文件传输: @adb:push <local_path> <remote_path> / @adb:pull <remote_path> <local_path>
+          - 自定义 shell: @adb:shell <command>
 
         返回 agent_steps（恒为 0，表示没有走大模型）。未识别的指令会抛出
         ValueError 由上层当普通错误捕获。
         """
-        raw = action[len(ADB_SHORTCUT_PREFIX):].strip().lower()
+        raw = action[len(ADB_SHORTCUT_PREFIX):].strip()
         if not raw:
             raise ValueError(f"无效的 @adb 指令: {action!r}")
 
@@ -700,6 +704,32 @@ class TestRunner:
         # 4) 桌面编辑模式类：@adb:edit_mode（长按桌面空白处进入编辑模式）
         if raw in _ADB_EDIT_MODE_KEYS:
             self._enter_edit_mode(adb_timeout, action)
+            return 0
+
+        # 5) 文件传输类：@adb:push / @adb:pull
+        if raw.startswith("push "):
+            parts = raw[5:].strip().split(None, 1)
+            if len(parts) != 2:
+                raise ValueError(f"@adb:push 格式错误，应为 '@adb:push <local> <remote>': {action!r}")
+            local_path, remote_path = parts
+            self._adb_run(["push", local_path, remote_path], adb_timeout, action)
+            return 0
+
+        if raw.startswith("pull "):
+            parts = raw[5:].strip().split(None, 1)
+            if len(parts) != 2:
+                raise ValueError(f"@adb:pull 格式错误，应为 '@adb:pull <remote> <local>': {action!r}")
+            remote_path, local_path = parts
+            self._adb_run(["pull", remote_path, local_path], adb_timeout, action)
+            return 0
+
+        # 6) 自定义 shell 命令类：@adb:shell <command>
+        if raw.startswith("shell "):
+            shell_cmd = raw[6:].strip()
+            if not shell_cmd:
+                raise ValueError(f"@adb:shell 命令不能为空: {action!r}")
+            self._adb_run(["shell", shell_cmd], adb_timeout, action)
+            time.sleep(0.5)
             return 0
 
         raise ValueError(f"未支持的 @adb 指令: {action!r}")
@@ -837,6 +867,9 @@ class TestRunner:
         if self.config.device_id:
             cmd.extend(["-s", self.config.device_id])
         cmd.extend(args)
+
+        #print(f"🔧 执行 adb 命令: {' '.join(cmd)} | timeout={timeout}s | action={action[:50]}")
+
         try:
             proc = subprocess.run(
                 cmd,
@@ -849,8 +882,10 @@ class TestRunner:
         except subprocess.TimeoutExpired as exc:
             raise StepTimeoutError(f"@adb 指令执行超时: 超过 {timeout} 秒") from exc
         except subprocess.CalledProcessError as exc:
+            returncode = exc.returncode
+            stdout = (exc.stdout or "").strip()
             stderr = (exc.stderr or "").strip()
-            raise RuntimeError(f"@adb 指令失败 ({action}): {stderr}") from exc
+            raise RuntimeError(f"@adb 指令失败 ({action}): returncode={returncode} stdout: {stdout} stderr: {stderr}") from exc
         except FileNotFoundError as exc:
             raise RuntimeError("adb 未安装或不在 PATH 中") from exc
 
@@ -988,11 +1023,29 @@ class TestRunner:
         Returns:
             True 如果所有 setup 步骤均通过，False 如果任一步骤失败。
         """
-        for step in case.setup:
+        step_results: list[StepResult] = []
+    
+        if not case.setup:
+            logger.debug("用例 %s 无 setup 步骤", case.id)
+            return True, step_results
+
+        logger.info("执行用例 %s 的 setup 步骤（共 %d 步）", case.id, len(case.setup))
+
+        for idx, step in enumerate(case.setup, 1):
+            logger.debug("执行 setup 步骤 [%d/%d]: %s", idx, len(case.setup), step.action[:40])
+
             result = self._execute_step(step, exec_mode=case.exec_mode)
-            if result.status != StepStatus.PASSED:
-                return False
-        return True
+            step_results.append(result)
+
+            if result.status == StepStatus.PASSED:
+                logger.debug("setup 步骤 [%d] 通过: %s", idx, step.action[:40])
+            else:
+                logger.error("setup 步骤 [%d] 失败: %s | 状态: %s | 错误: %s", 
+                            idx, step.action[:40], result.status.value, result.error_message)
+                return False, step_results
+
+        logger.info("用例 %s 的 setup 步骤全部通过", case.id)
+        return True, step_results
 
     def _run_teardown(self, case: TestCase) -> None:
         """执行用例级 teardown 步骤。无论结果如何都会执行完所有步骤。
@@ -1097,11 +1150,12 @@ class TestRunner:
 
         try:
             # 1. 执行用例级 setup
-            if not self._run_setup(case):
+            setup_passed, setup_results = self._run_setup(case)
+            if not setup_passed:
                 return CaseResult(
                     case=case,
                     status=CaseStatus.ERROR,
-                    step_results=[],
+                    step_results=setup_results,
                     duration=(datetime.now() - started_at).total_seconds(),
                     started_at=started_at,
                     finished_at=datetime.now(),

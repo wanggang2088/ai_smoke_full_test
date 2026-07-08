@@ -6,7 +6,7 @@ echo ============================================================
 echo.
 
 :: 检查 Python
-echo [1/5] 检查 Python 环境...
+echo [1/6] 检查 Python 环境...
 py --version >nul 2>&1
 if errorlevel 1 (
     echo   ❌ 未找到 Python，请先安装 Python 3.11+
@@ -17,7 +17,7 @@ if errorlevel 1 (
 for /f "tokens=2" %%i in ('py --version 2^>^&1') do echo   ✅ Python %%i
 
 :: 检查 ADB
-echo [2/5] 检查 ADB 环境...
+echo [2/6] 检查 ADB 环境...
 adb version >nul 2>&1
 if errorlevel 1 (
     echo   ❌ 未找到 ADB，请先安装 Android Platform Tools
@@ -35,8 +35,18 @@ if errorlevel 1 (
     echo   ✅ 已检测到 Android 设备
 )
 
+:: 检查 ffmpeg（录屏用，软依赖）
+echo [3/6] 检查 ffmpeg（录屏，可选）...
+ffmpeg -version >nul 2>&1
+if errorlevel 1 (
+    echo   ⚠️  未找到 ffmpeg（仅影响失败用例录屏，不阻塞冒烟执行）
+    echo   下载地址: https://www.gyan.dev/ffmpeg/builds/  解压后把 bin 目录加入 PATH
+) else (
+    echo   ✅ ffmpeg 已安装
+)
+
 :: 安装 Open-AutoGLM（已随分享包打入同级 ..\Open-AutoGLM）
-echo [3/5] 安装 Open-AutoGLM（底层 Agent 能力）...
+echo [4/6] 安装 Open-AutoGLM（底层 Agent 能力）...
 if exist "..\Open-AutoGLM\setup.py" (
     py -m pip install -e "..\Open-AutoGLM\" -q
     echo   ✅ Open-AutoGLM 安装完成
@@ -45,12 +55,12 @@ if exist "..\Open-AutoGLM\setup.py" (
 )
 
 :: 安装测试框架依赖
-echo [4/5] 安装测试框架依赖...
+echo [5/6] 安装测试框架依赖...
 py -m pip install -r requirements.txt -q
 echo   ✅ 依赖安装完成
 
-:: 配置 API Key
-echo [5/5] 配置 API Key...
+:: 配置 API Key（先备好 .env，再交互输入并 setx 到用户环境变量）
+echo [6/6] 配置 API Key...
 if not exist ".env" (
     if exist ".env.example" (
         copy .env.example .env >nul
@@ -63,6 +73,15 @@ if not exist ".env" (
     )
 ) else (
     echo   ✅ .env 文件已存在
+)
+set "APIKEY="
+set /p "APIKEY=  请输入智谱 BigModel API Key（直接回车跳过，稍后自行写入 .env）: "
+if defined APIKEY (
+    setx AUTOGLM_API_KEY "%APIKEY%" >nul
+    set "AUTOGLM_API_KEY=%APIKEY%"
+    echo   ✅ 已写入用户环境变量 AUTOGLM_API_KEY（新开终端生效；插件真机执行读此变量）
+) else (
+    echo   ⚠️  未输入；请自行编辑 .env 或手动执行：setx AUTOGLM_API_KEY "你的key"
 )
 
 echo.

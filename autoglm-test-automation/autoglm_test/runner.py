@@ -144,6 +144,10 @@ def select_branch(case: TestCase, fingerprint: DeviceFingerprint | Any) -> list[
 # 首批支持 home/back，后续可扩展。
 # ---------------------------------------------------------------------------
 ADB_SHORTCUT_PREFIX = "@adb:"
+CASE_REF_PREFIX = "@case:"
+
+# ${SECRETS.namespace.field} 变量替换正则
+_SECRETS_RE = re.compile(r"\$\{SECRETS\.([^.\}\s]+)\.([^\}\s]+)\}")
 
 # keyevent 类直通：@adb:home / @adb:back / @adb:volume_up / @adb:volume_down / @adb:volume_mute
 # 物理按键（音量键）不是触摸事件，record_case 的 getevent 状态机抓不到，必须用 @adb 直通
@@ -294,6 +298,92 @@ class TestRunner:
             retention=RecordRetention(config.record_retention),
             enabled=(config.record_retention != "none"),
         )
+        # @case: 用例注册表 {case_id: TestCase}，由 run_suite 加载后填充
+        self._case_registry: dict[str, TestCase] = {}
+        # ${SECRETS.x.y} 变量字典，延迟加载
+        self._secrets: dict[str, Any] | None = None
+        # 当前套件所在目录（用于查找 credentials.yaml）
+        self._suite_dir: str = ""
+
+    # ---------------------------------------------------------------------------
+    # 凭证变量替换
+    # ---------------------------------------------------------------------------
+
+    def _load_secrets(self) -> dict[str, Any]:
+        """加载 .secrets/credentials.yaml，按 accounts 命名空间展平。
+
+        查找顺序（取第一个存在的）：
+          1. 套件文件同目录的 .secrets/credentials.yaml
+          2. 向上逐级查找，直到文件系统根目录
+        """
+        import yaml  # 本地导入，避免无 yaml 时影响基础路径
+
+        search_dir = self._suite_dir or os.getcwd()
+        candidate = search_dir
+        for _ in range(20):  # 最多向上 20 级
+            path = os.path.join(candidate, ".secrets", "credentials.yaml")
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8") as f:
+                    data = yaml.safe_load(f) or {}
+                accounts: dict = data.get("accounts", {})
+                logger.info("已加载凭证文件: %s", path)
+                return accounts
+            parent = os.path.dirname(candidate)
+            if parent == candidate:
+                break
+            candidate = parent
+        logger.warning("未找到 .secrets/credentials.yaml，${SECRETS.*} 变量将保持原样")
+        return {}
+
+    def _resolve_text(self, text: str) -> str:
+        """把 text 中的 ${SECRETS.namespace.field} 替换为凭证实际值。"""
+        if "${SECRETS." not in text:
+            return text
+        if self._secrets is None:
+            self._secrets = self._load_secrets()
+
+        def _sub(m: re.Match) -> str:
+            ns, field = m.group(1), m.group(2)
+            val = (self._secrets or {}).get(ns, {}).get(field)
+            if val is None:
+                logger.warning("凭证变量未找到: ${SECRETS.%s.%s}", ns, field)
+                return m.group(0)
+            return str(val)
+
+        return _SECRETS_RE.sub(_sub, text)
+
+    def _resolve_step(self, step: TestStep) -> TestStep:
+        """返回 action/assertion 已替换凭证变量的步骤副本（不修改原对象）。"""
+        new_action = self._resolve_text(step.action)
+        new_assertion = self._resolve_text(step.assertion) if step.assertion else step.assertion
+        if new_action is step.action and new_assertion is step.assertion:
+            return step
+        return replace(step, action=new_action, assertion=new_assertion)
+
+    # ---------------------------------------------------------------------------
+    # @case: 子用例内联执行
+    # ---------------------------------------------------------------------------
+
+    def _run_case_ref(self, action: str, timeout: int) -> list[StepResult]:
+        """内联执行 @case:<case_id> 引用的子用例 steps（不执行其 setup/teardown）。
+
+        返回各步骤结果列表；任一步骤 FAILED/ERROR 时终止后续步骤。
+        """
+        case_id = action[len(CASE_REF_PREFIX):].strip()
+        sub_case = self._case_registry.get(case_id)
+        if sub_case is None:
+            raise ValueError(
+                f"@case: 引用的用例 {case_id!r} 未在当前套件中找到，"
+                f"请确认 cases.yaml 已包含该用例 id。"
+            )
+        results: list[StepResult] = []
+        for step in sub_case.steps:
+            step = self._resolve_step(step)
+            result = self._execute_step(step, exec_mode=sub_case.exec_mode)
+            results.append(result)
+            if result.status in (StepStatus.FAILED, StepStatus.ERROR):
+                break
+        return results
 
     # Maximum number of ADB reconnection attempts
     MAX_RECONNECT_ATTEMPTS = 3
@@ -375,6 +465,27 @@ class TestRunner:
         Returns:
             StepResult 包含步骤状态、耗时、截图和断言结果。
         """
+        # 凭证变量替换（${SECRETS.x.y}）
+        step = self._resolve_step(step)
+
+        # @case: 子用例内联展开（直接返回，不走后续 agent/adb 分支）
+        if step.action.startswith(CASE_REF_PREFIX):
+            sub_results = self._run_case_ref(step.action, step.timeout)
+            if not sub_results:
+                return StepResult(
+                    step=step, status=StepStatus.PASSED, duration=0.0,
+                    agent_steps=0, assert_result=None, error_message=None, screenshots=[],
+                )
+            last = sub_results[-1]
+            return StepResult(
+                step=step, status=last.status,
+                duration=sum(r.duration for r in sub_results),
+                agent_steps=sum(r.agent_steps for r in sub_results),
+                assert_result=last.assert_result,
+                error_message=last.error_message,
+                screenshots=[s for r in sub_results for s in r.screenshots],
+            )
+
         screenshots: list[str] = []
         assert_result: AssertResult | None = None
         agent_steps = 0
@@ -1318,6 +1429,11 @@ class TestRunner:
         # 1. 加载套件
         loader = TestCaseLoader()
         suite = loader.load_suite(suite_path)
+
+        # 填充 @case: 注册表 & 记录套件目录（供变量替换查找凭证文件）
+        self._suite_dir = os.path.dirname(os.path.abspath(suite_path))
+        self._case_registry = {c.id: c for c in suite.cases}
+        self._secrets = None  # 重置，下次用时重新从当前套件目录查找
 
         # 2. 过滤用例
         cases = filter_cases(

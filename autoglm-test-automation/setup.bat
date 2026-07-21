@@ -1,97 +1,97 @@
 @echo off
-chcp 65001 >nul
+chcp 936 >nul
 echo ============================================================
-echo   AutoGLM 冒烟测试框架 - 一键部署脚本 (Windows)
+echo   AutoGLM ð�̲��Կ�� - һ������ű� (Windows)
 echo ============================================================
 echo.
 
-:: 检查 Python
-echo [1/6] 检查 Python 环境...
+:: ��� Python
+echo [1/6] ��� Python ����...
 py --version >nul 2>&1
 if errorlevel 1 (
-    echo   ❌ 未找到 Python，请先安装 Python 3.11+
-    echo   下载地址: https://www.python.org/downloads/
+    echo   [X] δ�ҵ� Python�����Ȱ�װ Python 3.11+
+    echo   ���ص�ַ: https://www.python.org/downloads/
     pause
     exit /b 1
 )
-for /f "tokens=2" %%i in ('py --version 2^>^&1') do echo   ✅ Python %%i
+for /f "tokens=2" %%i in ('py --version 2^>^&1') do echo   [OK] Python %%i
 
-:: 检查 ADB
-echo [2/6] 检查 ADB 环境...
+:: ��� ADB
+echo [2/6] ��� ADB ����...
 adb version >nul 2>&1
 if errorlevel 1 (
-    echo   ❌ 未找到 ADB，请先安装 Android Platform Tools
-    echo   下载地址: https://developer.android.com/tools/releases/platform-tools
+    echo   [X] δ�ҵ� ADB�����Ȱ�װ Android Platform Tools
+    echo   ���ص�ַ: https://developer.android.com/tools/releases/platform-tools
     pause
     exit /b 1
 )
-echo   ✅ ADB 已安装
+echo   [OK] ADB �Ѱ�װ
 
-:: 检查设备连接
+:: ����豸����
 adb devices | findstr "device$" >nul 2>&1
 if errorlevel 1 (
-    echo   ⚠️  未检测到 Android 设备，请用 USB 连接手机并开启 USB 调试
+    echo   [!] δ��⵽ Android �豸������ USB �����ֻ������� USB ����
 ) else (
-    echo   ✅ 已检测到 Android 设备
+    echo   [OK] �Ѽ�⵽ Android �豸
 )
 
-:: 检查 ffmpeg（录屏用，软依赖）
-echo [3/6] 检查 ffmpeg（录屏，可选）...
+:: ��� ffmpeg��¼���ã���������
+echo [3/6] ��� ffmpeg��¼������ѡ��...
 ffmpeg -version >nul 2>&1
 if errorlevel 1 (
-    echo   ⚠️  未找到 ffmpeg（仅影响失败用例录屏，不阻塞冒烟执行）
-    echo   下载地址: https://www.gyan.dev/ffmpeg/builds/  解压后把 bin 目录加入 PATH
+    echo   [!] δ�ҵ� ffmpeg����Ӱ��ʧ������¼����������ð��ִ�У�
+    echo   ���ص�ַ: https://www.gyan.dev/ffmpeg/builds/  ��ѹ��� bin Ŀ¼���� PATH
 ) else (
-    echo   ✅ ffmpeg 已安装
+    echo   [OK] ffmpeg �Ѱ�װ
 )
 
-:: 安装 Open-AutoGLM（已随分享包打入同级 ..\Open-AutoGLM）
-echo [4/6] 安装 Open-AutoGLM（底层 Agent 能力）...
+:: ��װ Open-AutoGLM���������������ͬ�� ..\Open-AutoGLM��
+echo [4/6] ��װ Open-AutoGLM���ײ� Agent ������...
 if exist "..\Open-AutoGLM\setup.py" (
-    py -m pip install -e "..\Open-AutoGLM\" -q
-    echo   ✅ Open-AutoGLM 安装完成
+    py -m pip install -e "..\Open-AutoGLM" -q
+    echo   [OK] Open-AutoGLM ��װ���
 ) else (
-    echo   ⚠️  未找到 Open-AutoGLM 目录，跳过（仅影响真机执行，不影响用例生成）
+    echo   [!] δ�ҵ� Open-AutoGLM Ŀ¼����������Ӱ�����ִ�У���Ӱ���������ɣ�
 )
 
-:: 安装测试框架依赖
-echo [5/6] 安装测试框架依赖...
+:: ��װ���Կ������
+echo [5/6] ��װ���Կ������...
 py -m pip install -r requirements.txt -q
-echo   ✅ 依赖安装完成
+echo   [OK] ������װ���
 
-:: 配置 API Key（先备好 .env，再交互输入并 setx 到用户环境变量）
-echo [6/6] 配置 API Key...
+:: ���� API Key���ȱ��� .env���ٽ������벢 setx ���û�����������
+echo [6/6] ���� API Key...
 if not exist ".env" (
     if exist ".env.example" (
         copy .env.example .env >nul
-        echo   ✅ 已创建 .env 文件，请编辑填入 API Key
-        echo   文件位置: %cd%\.env
-        echo   智谱 BigModel API Key 申请: https://open.bigmodel.cn/
+        echo   [OK] �Ѵ��� .env �ļ�����༭���� API Key
+        echo   �ļ�λ��: %cd%\.env
+        echo   ���� BigModel API Key ����: https://open.bigmodel.cn/
     ) else (
         echo AUTOGLM_API_KEY=your-api-key-here> .env
-        echo   ✅ 已创建 .env 文件，请编辑填入 API Key
+        echo   [OK] �Ѵ��� .env �ļ�����༭���� API Key
     )
 ) else (
-    echo   ✅ .env 文件已存在
+    echo   [OK] .env �ļ��Ѵ���
 )
 set "APIKEY="
-set /p "APIKEY=  请输入智谱 BigModel API Key（直接回车跳过，稍后自行写入 .env）: "
+set /p "APIKEY=  ���������� BigModel API Key��ֱ�ӻس��������Ժ�����д�� .env��: "
 if defined APIKEY (
     setx AUTOGLM_API_KEY "%APIKEY%" >nul
     set "AUTOGLM_API_KEY=%APIKEY%"
-    echo   ✅ 已写入用户环境变量 AUTOGLM_API_KEY（新开终端生效；插件真机执行读此变量）
+    echo   [OK] ��д���û��������� AUTOGLM_API_KEY���¿��ն���Ч��������ִ�ж��˱�����
 ) else (
-    echo   ⚠️  未输入；请自行编辑 .env 或手动执行：setx AUTOGLM_API_KEY "你的key"
+    echo   [!] δ���룻�����б༭ .env ���ֶ�ִ�У�setx AUTOGLM_API_KEY "���key"
 )
 
 echo.
 echo ============================================================
-echo   部署完成！
+echo   ������ɣ�
 echo ============================================================
 echo.
-echo   下一步：
-echo   1. 编辑 .env 文件，填入智谱 BigModel API Key（目前免费）
-echo   2. 用 USB 连接 Android 手机，开启 USB 调试
-echo   3. 运行测试：py -m autoglm_test run test_cases/example_suite.yaml
+echo   ��һ����
+echo   1. �༭ .env �ļ����������� BigModel API Key��Ŀǰ��ѣ�
+echo   2. �� USB ���� Android �ֻ������� USB ����
+echo   3. ���в��ԣ�py -m autoglm_test run test_cases/example_suite.yaml
 echo.
 pause

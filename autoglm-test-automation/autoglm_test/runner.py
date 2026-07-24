@@ -37,6 +37,15 @@ from autoglm_test.models import (
 )
 from autoglm_test.screenshot import ScreenshotManager
 from autoglm_test.screen_record import RecordRetention, ScreenRecordManager
+from autoglm_test.agent_telemetry import (
+    AgentTelemetry,
+    STEP_TIMEOUT_THREAD_ALIVE,
+    STEP_TIMEOUT_THREAD_STOPPED,
+)
+from autoglm_test.api_probe import APIProbe
+from autoglm_test.device_readiness import DeviceReadinessChecker
+from autoglm_test.diagnostic_artifact import DiagnosticArtifact, write_artifact
+from autoglm_test.screenshot_diagnostics import ScreenshotDiagnostics
 
 logger = logging.getLogger(__name__)
 
@@ -284,6 +293,11 @@ class TestRunner:
         assertion_checker: AssertionChecker | None = None,
         screenshot_manager: ScreenshotManager | None = None,
         screen_record_manager: ScreenRecordManager | None = None,
+        device_readiness_checker: DeviceReadinessChecker | None = None,
+        api_probe: APIProbe | None = None,
+        screenshot_diagnostics: ScreenshotDiagnostics | None = None,
+        telemetry: AgentTelemetry | None = None,
+        artifact_syncer: Any | None = None,
     ) -> None:
         self.config = config
         self.agent = agent
@@ -298,6 +312,35 @@ class TestRunner:
             retention=RecordRetention(config.record_retention),
             enabled=(config.record_retention != "none"),
         )
+        # ---- 诊断能力（全部 opt-in；未启用/未注入时行为与既有完全一致）----
+        # 设备就绪只读预检（需求 15）
+        self.device_readiness_checker = device_readiness_checker
+        if self.device_readiness_checker is None and config.device_readiness_check:
+            self.device_readiness_checker = DeviceReadinessChecker(device_id=config.device_id)
+        # 模型 API 预检（需求 17）
+        self.api_probe = api_probe
+        if self.api_probe is None and config.api_probe_enabled:
+            self.api_probe = APIProbe(
+                api_key=config.api_key,
+                base_url=config.api_base_url,
+                model_name=config.api_model_name,
+            )
+        # 截图质量诊断（需求 16）
+        self.screenshot_diagnostics = screenshot_diagnostics
+        if self.screenshot_diagnostics is None and config.screenshot_diagnostics_enabled:
+            self.screenshot_diagnostics = ScreenshotDiagnostics()
+        # PhoneAgent 可观测性遥测（需求 17.10-17.12, 18）
+        self.telemetry = telemetry or AgentTelemetry()
+        # 诊断产物 NAS 同步回调（需求 19.6，可选）
+        self.artifact_syncer = artifact_syncer
+        # API 预检结果（缓存一次，供 artifact + 首步门禁复用）
+        self._api_probe_result: Any | None = None
+        # 首个自然语言步骤是否已做过 API 预检
+        self._api_probed = False
+        # API 预检失败后是否阻断后续自然语言步骤
+        self._api_blocked = False
+        # 设备就绪预检结果（供 artifact）
+        self._device_readiness_result: Any | None = None
         # @case: 用例注册表 {case_id: TestCase}，由 run_suite 加载后填充
         self._case_registry: dict[str, TestCase] = {}
         # ${SECRETS.x.y} 变量字典，延迟加载
@@ -491,6 +534,8 @@ class TestRunner:
         agent_steps = 0
         error_message: str | None = None
         status = StepStatus.PASSED
+        screenshot_diagnosis: dict[str, Any] | None = None
+        step_diagnostic: dict[str, Any] | None = None
 
         start_time = time.time()
 
@@ -527,6 +572,27 @@ class TestRunner:
             #    否则若该步带 replay_ratio（小目标 tap），走「坐标优先」直接 adb tap
             used_replay_tap = False
             replay_ratio = getattr(step, "replay_ratio", None)
+            is_natural_language = (
+                not step.action.startswith(ADB_SHORTCUT_PREFIX) and not replay_ratio
+            )
+            # 需求 17：首个自然语言步骤执行前做模型 API 预检；未就绪则本步及后续
+            #          自然语言步骤按分类快速失败（ERROR），@adb/坐标步不受影响。
+            if is_natural_language and self.api_probe is not None:
+                probe_error = self._ensure_api_probed()
+                if probe_error is not None:
+                    duration = time.time() - start_time
+                    return StepResult(
+                        step=step,
+                        status=StepStatus.ERROR,
+                        duration=duration,
+                        agent_steps=0,
+                        assert_result=None,
+                        error_message=probe_error,
+                        screenshots=screenshots,
+                        diagnostic={"api_probe": self._api_probe_result.to_dict()}
+                        if self._api_probe_result is not None
+                        else None,
+                    )
             if step.action.startswith(ADB_SHORTCUT_PREFIX):
                 agent_steps = self._run_adb_shortcut(step.action, step.timeout)
             elif replay_ratio:
@@ -555,6 +621,10 @@ class TestRunner:
                 try:
                     shot = self.screenshot_manager.capture(f"after_{step.action[:20]}")
                     screenshots.append(shot.path)
+                    # 需求 16：对执行后截图做质量诊断（黑屏/链路异常/连续相同帧）。
+                    #          只读诊断，不改变步骤成败判定，结果附到 StepResult 供报告下钻。
+                    if self.screenshot_diagnostics is not None:
+                        screenshot_diagnosis = self._diagnose_shot(shot)
                 except Exception as exc:
                     logger.warning("执行后截图失败: %s", exc)
 
@@ -563,7 +633,6 @@ class TestRunner:
                 step.assertion
                 and status == StepStatus.PASSED
                 and self.assertion_checker
-                and not step.action.startswith(ADB_SHORTCUT_PREFIX)
             ):
                 latest = (
                     self.screenshot_manager.get_latest()
@@ -621,9 +690,13 @@ class TestRunner:
                 except StepTimeoutError:
                     logger.warning("视觉兜底执行超时，保持坐标点击的失败结论: %s", step.action[:40])
 
-        except StepTimeoutError:
+        except StepTimeoutError as exc:
             status = StepStatus.ERROR
             error_message = "步骤执行超时"
+            # 需求 18：附带超时诊断（阻塞阶段/清理结果/线程存活分类）供报告下钻。
+            timeout_diag = getattr(exc, "diagnostic", None)
+            if timeout_diag is not None:
+                step_diagnostic = timeout_diag
         except DeviceConnectionError:
             # 需求 12.1: ADB 断连需要传播到上层处理
             raise
@@ -642,7 +715,54 @@ class TestRunner:
             assert_result=assert_result,
             error_message=error_message,
             screenshots=screenshots,
+            screenshot_diagnosis=screenshot_diagnosis,
+            diagnostic=step_diagnostic,
         )
+
+    def _ensure_api_probed(self) -> str | None:
+        """首个自然语言步骤前做一次模型 API 预检（需求 17）。
+
+        预检只做一次并缓存结果。未就绪（config 缺失/DNS/连接/TLS/鉴权/限流/服务端）
+        时返回错误信息，供上层将本步及后续自然语言步骤按分类快速失败；就绪返回 None。
+        预检失败会置 _api_blocked，使后续自然语言步骤直接快速失败、不再重复探测。
+        """
+        if self._api_blocked:
+            result = self._api_probe_result
+            cls = getattr(result, "classification", "API_NOT_READY")
+            return f"模型 API 预检未通过（{cls}），跳过自然语言步骤"
+        if self._api_probed:
+            return None
+        self._api_probed = True
+        try:
+            result = self.api_probe.probe()
+        except Exception as exc:  # noqa: BLE001 - 预检自身异常不应崩溃执行
+            logger.warning("模型 API 预检异常: %s", type(exc).__name__)
+            self._api_blocked = True
+            self._api_probe_result = None
+            return f"模型 API 预检异常（{type(exc).__name__}）"
+        self._api_probe_result = result
+        if not getattr(result, "ready", False):
+            self._api_blocked = True
+            return f"模型 API 预检未通过（{result.classification}），跳过自然语言步骤"
+        return None
+
+    def _diagnose_shot(self, shot: Any) -> dict[str, Any] | None:
+        """对一张截图做质量诊断（需求 16）。异常降级为 None，绝不影响步骤成败。"""
+        try:
+            import base64
+
+            png = base64.b64decode(shot.base64_content) if shot.base64_content else b""
+            screen_on = interactive = None
+            if self._device_readiness_result is not None:
+                screen_on = getattr(self._device_readiness_result, "screen_on", None)
+                interactive = getattr(self._device_readiness_result, "interactive", None)
+            diag = self.screenshot_diagnostics.analyze(
+                png, screen_on=screen_on, interactive=interactive
+            )
+            return diag.to_dict()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("截图质量诊断失败: %s", type(exc).__name__)
+            return None
 
     def _precheck_idempotent(
         self, step: TestStep
@@ -768,18 +888,15 @@ class TestRunner:
     def _run_adb_shortcut(self, action: str, timeout: int) -> int:
         """处理 @adb: 开头的快捷指令，跳过 PhoneAgent。
 
-        支持六类:
+        支持三类:
           - keyevent : @adb:home / @adb:back
           - shell 序列(屏幕旋转等物理操作): @adb:rotate_landscape / @adb:rotate_portrait / @adb:rotate_auto
           - 整机重启: @adb:reboot
-          - 桌面编辑模式: @adb:edit_mode
-          - 文件传输: @adb:push <local_path> <remote_path> / @adb:pull <remote_path> <local_path>
-          - 自定义 shell: @adb:shell <command>
 
         返回 agent_steps（恒为 0，表示没有走大模型）。未识别的指令会抛出
         ValueError 由上层当普通错误捕获。
         """
-        raw = action[len(ADB_SHORTCUT_PREFIX):].strip()
+        raw = action[len(ADB_SHORTCUT_PREFIX):].strip().lower()
         if not raw:
             raise ValueError(f"无效的 @adb 指令: {action!r}")
 
@@ -815,32 +932,6 @@ class TestRunner:
         # 4) 桌面编辑模式类：@adb:edit_mode（长按桌面空白处进入编辑模式）
         if raw in _ADB_EDIT_MODE_KEYS:
             self._enter_edit_mode(adb_timeout, action)
-            return 0
-
-        # 5) 文件传输类：@adb:push / @adb:pull
-        if raw.startswith("push "):
-            parts = raw[5:].strip().split(None, 1)
-            if len(parts) != 2:
-                raise ValueError(f"@adb:push 格式错误，应为 '@adb:push <local> <remote>': {action!r}")
-            local_path, remote_path = parts
-            self._adb_run(["push", local_path, remote_path], adb_timeout, action)
-            return 0
-
-        if raw.startswith("pull "):
-            parts = raw[5:].strip().split(None, 1)
-            if len(parts) != 2:
-                raise ValueError(f"@adb:pull 格式错误，应为 '@adb:pull <remote> <local>': {action!r}")
-            remote_path, local_path = parts
-            self._adb_run(["pull", remote_path, local_path], adb_timeout, action)
-            return 0
-
-        # 6) 自定义 shell 命令类：@adb:shell <command>
-        if raw.startswith("shell "):
-            shell_cmd = raw[6:].strip()
-            if not shell_cmd:
-                raise ValueError(f"@adb:shell 命令不能为空: {action!r}")
-            self._adb_run(["shell", shell_cmd], adb_timeout, action)
-            time.sleep(0.5)
             return 0
 
         raise ValueError(f"未支持的 @adb 指令: {action!r}")
@@ -978,9 +1069,6 @@ class TestRunner:
         if self.config.device_id:
             cmd.extend(["-s", self.config.device_id])
         cmd.extend(args)
-
-        #print(f"🔧 执行 adb 命令: {' '.join(cmd)} | timeout={timeout}s | action={action[:50]}")
-
         try:
             proc = subprocess.run(
                 cmd,
@@ -993,10 +1081,8 @@ class TestRunner:
         except subprocess.TimeoutExpired as exc:
             raise StepTimeoutError(f"@adb 指令执行超时: 超过 {timeout} 秒") from exc
         except subprocess.CalledProcessError as exc:
-            returncode = exc.returncode
-            stdout = (exc.stdout or "").strip()
             stderr = (exc.stderr or "").strip()
-            raise RuntimeError(f"@adb 指令失败 ({action}): returncode={returncode} stdout: {stdout} stderr: {stderr}") from exc
+            raise RuntimeError(f"@adb 指令失败 ({action}): {stderr}") from exc
         except FileNotFoundError as exc:
             raise RuntimeError("adb 未安装或不在 PATH 中") from exc
 
@@ -1038,9 +1124,12 @@ class TestRunner:
         thread.join(timeout=timeout)
 
         if thread.is_alive():
-            raise StepTimeoutError(
-                f"步骤执行超时: 超过 {timeout} 秒"
-            )
+            # 需求 18.5-18.8：记录超时现场 + 清理尝试 + 分类（线程仍活/已停）。
+            diag = self._record_timeout_diagnostics(thread, timeout)
+            err = StepTimeoutError(f"步骤执行超时: 超过 {timeout} 秒")
+            # 把超时诊断挂到异常上，供 _execute_step 写入 StepResult.diagnostic。
+            err.diagnostic = diag  # type: ignore[attr-defined]
+            raise err
 
         if exception_holder:
             raise exception_holder[0]
@@ -1061,6 +1150,70 @@ class TestRunner:
 
         # 不应到达此处，但作为安全回退
         return AgentResult(steps=0)
+
+    def _record_timeout_diagnostics(
+        self, thread: threading.Thread, timeout: float
+    ) -> dict[str, Any] | None:
+        """记录步骤超时现场与清理结果，返回可挂到异常/StepResult 的诊断 dict（需求 18.5-18.8）。
+
+        Python 线程无法强制杀死：若 agent 暴露 cancel/stop 方法则尽力调用，否则仅记录
+        "已请求取消 + 线程仍存活"。清理后线程仍存活 → STEP_TIMEOUT_THREAD_ALIVE；
+        已停 → STEP_TIMEOUT_THREAD_STOPPED。遥测未启用时仍返回轻量诊断 dict。
+        """
+        blocking_phase = self.telemetry.last_phase() if self.telemetry else None
+        last_model_error = self.telemetry.last_model_error() if self.telemetry else None
+        step_count = getattr(self.agent, "step_count", None)
+        event = None
+        if self.telemetry is not None:
+            event = self.telemetry.record_timeout(
+                blocking_phase=blocking_phase,
+                round_index=None,
+                step_count=step_count,
+                thread_alive_at_timeout=True,
+                timeout_seconds=timeout,
+            )
+        # 尽力请求取消（agent 若支持）
+        cleanup_start = time.time()
+        cancel_requested = False
+        for cancel_attr in ("cancel", "stop", "abort"):
+            fn = getattr(self.agent, cancel_attr, None)
+            if callable(fn):
+                try:
+                    fn()
+                    cancel_requested = True
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("请求 agent.%s() 取消失败: %s", cancel_attr, exc)
+                break
+        # 给一个短暂的收尾窗口再复查线程状态
+        thread.join(timeout=1.0)
+        thread_alive_after = thread.is_alive()
+        cleanup_duration = time.time() - cleanup_start
+        classification = (
+            STEP_TIMEOUT_THREAD_ALIVE if thread_alive_after else STEP_TIMEOUT_THREAD_STOPPED
+        )
+        if event is not None:
+            self.telemetry.record_cleanup(
+                event,
+                cancel_requested=cancel_requested,
+                cleanup_result="thread_alive" if thread_alive_after else "thread_stopped",
+                cleanup_duration=cleanup_duration,
+                thread_alive_after_cleanup=thread_alive_after,
+            )
+        logger.warning(
+            "步骤超时清理: 分类=%s 阻塞阶段=%s 最后模型异常=%s 线程存活=%s 清理耗时=%.2fs",
+            classification, blocking_phase, last_model_error,
+            thread_alive_after, cleanup_duration,
+        )
+        return {
+            "classification": classification,
+            "blocking_phase": blocking_phase,
+            "last_model_error": last_model_error,
+            "step_count": step_count,
+            "cancel_requested": cancel_requested,
+            "thread_alive_after_cleanup": thread_alive_after,
+            "cleanup_duration": cleanup_duration,
+            "timeout_seconds": timeout,
+        }
 
     def _run_agent_single_step(self, action: str, timeout: int) -> AgentResult:
         """逐步回放模式：让 agent 看当前屏执行**一个**原子动作就返回（不自治多步）。
@@ -1134,29 +1287,11 @@ class TestRunner:
         Returns:
             True 如果所有 setup 步骤均通过，False 如果任一步骤失败。
         """
-        step_results: list[StepResult] = []
-    
-        if not case.setup:
-            logger.debug("用例 %s 无 setup 步骤", case.id)
-            return True, step_results
-
-        logger.info("执行用例 %s 的 setup 步骤（共 %d 步）", case.id, len(case.setup))
-
-        for idx, step in enumerate(case.setup, 1):
-            logger.debug("执行 setup 步骤 [%d/%d]: %s", idx, len(case.setup), step.action[:40])
-
+        for step in case.setup:
             result = self._execute_step(step, exec_mode=case.exec_mode)
-            step_results.append(result)
-
-            if result.status == StepStatus.PASSED:
-                logger.debug("setup 步骤 [%d] 通过: %s", idx, step.action[:40])
-            else:
-                logger.error("setup 步骤 [%d] 失败: %s | 状态: %s | 错误: %s", 
-                            idx, step.action[:40], result.status.value, result.error_message)
-                return False, step_results
-
-        logger.info("用例 %s 的 setup 步骤全部通过", case.id)
-        return True, step_results
+            if result.status != StepStatus.PASSED:
+                return False
+        return True
 
     def _run_teardown(self, case: TestCase) -> None:
         """执行用例级 teardown 步骤。无论结果如何都会执行完所有步骤。
@@ -1261,12 +1396,11 @@ class TestRunner:
 
         try:
             # 1. 执行用例级 setup
-            setup_passed, setup_results = self._run_setup(case)
-            if not setup_passed:
+            if not self._run_setup(case):
                 return CaseResult(
                     case=case,
                     status=CaseStatus.ERROR,
-                    step_results=setup_results,
+                    step_results=[],
                     duration=(datetime.now() - started_at).total_seconds(),
                     started_at=started_at,
                     finished_at=datetime.now(),
@@ -1445,6 +1579,45 @@ class TestRunner:
         case_results: list[CaseResult] = []
         suite_setup_failed = False
 
+        # 2.5 设备就绪只读预检（需求 15）：未就绪 → 所有用例标记 SKIPPED、不执行 setup。
+        device_not_ready = False
+        if self.device_readiness_checker is not None:
+            try:
+                self._device_readiness_result = self.device_readiness_checker.check()
+                if not getattr(self._device_readiness_result, "ready", False):
+                    device_not_ready = True
+                    logger.warning(
+                        "设备就绪预检未通过（%s），跳过全部用例",
+                        getattr(self._device_readiness_result, "classification", "?"),
+                    )
+            except Exception as exc:  # noqa: BLE001 - 预检异常不应崩溃执行
+                logger.warning("设备就绪预检异常: %s", type(exc).__name__)
+
+        if device_not_ready:
+            for case in cases:
+                case_results.append(CaseResult(
+                    case=case,
+                    status=CaseStatus.SKIPPED,
+                    step_results=[],
+                    duration=0.0,
+                ))
+            finished_at = datetime.now()
+            skipped_result = SuiteResult(
+                suite=suite,
+                case_results=case_results,
+                duration=(finished_at - started_at).total_seconds(),
+                total=len(case_results),
+                passed=0,
+                failed=0,
+                error=0,
+                skipped=len(case_results),
+                started_at=started_at,
+                finished_at=finished_at,
+            )
+            self._finalize_diagnostics(skipped_result)
+            self._generate_report(skipped_result)
+            return skipped_result
+
         try:
             # 3. 执行套件级 setup
             for step in suite.setup:
@@ -1537,17 +1710,67 @@ class TestRunner:
             finished_at=finished_at,
         )
 
-        # 7. 自动生成报告
+        # 7. 落盘诊断产物（需求 19）+ 自动生成报告
+        self._finalize_diagnostics(suite_result)
+        self._generate_report(suite_result)
+
+        return suite_result
+
+    def _generate_report(self, suite_result: SuiteResult) -> None:
+        """生成 HTML/JSON 报告（失败不致命）。"""
         try:
             from autoglm_test.reporter import TestReporter
             reporter = TestReporter(self.config.output_dir)
-            for cr in case_results:
+            for cr in suite_result.case_results:
                 reporter.add_case_result(cr)
             reporter.generate(suite_result)
             logger.info("报告已生成: %s/", self.config.output_dir)
         except Exception as exc:
             logger.warning("报告生成失败: %s", exc)
 
-        return suite_result
+    def _finalize_diagnostics(self, suite_result: SuiteResult) -> None:
+        """聚合并落盘结构化诊断产物（需求 19）。
+
+        未启用（config.diagnostic_artifact_enabled=False）时直接返回，行为与既有一致。
+        落盘/同步失败时在 SuiteResult 标注 diagnostic_artifact_ok=False，供上层判定本次
+        运行不应视为完全成功（需求 19.5/19.6）。
+        """
+        if not self.config.diagnostic_artifact_enabled:
+            return
+        # 聚合各步骤截图诊断到产物
+        shot_diags: list[dict[str, Any]] = []
+        for cr in suite_result.case_results:
+            for sr in cr.step_results:
+                if getattr(sr, "screenshot_diagnosis", None):
+                    shot_diags.append(sr.screenshot_diagnosis)
+        artifact = DiagnosticArtifact(
+            device_readiness=(
+                self._device_readiness_result.to_dict()
+                if self._device_readiness_result is not None
+                else None
+            ),
+            screenshot_diagnostics=shot_diags,
+            api_probe=(
+                self._api_probe_result.to_dict()
+                if self._api_probe_result is not None
+                else None
+            ),
+            agent_telemetry=self.telemetry.to_dict() if self.telemetry else None,
+        )
+        result = write_artifact(
+            artifact, self.config.output_dir, syncer=self.artifact_syncer
+        )
+        suite_result.diagnostic_artifact_path = result.relative_path
+        suite_result.diagnostic_artifact_hash = result.integrity_hash
+        ok = result.success and (result.synced is not False)
+        suite_result.diagnostic_artifact_ok = ok
+        if not ok:
+            suite_result.diagnostic_artifact_error = (
+                result.error_type or result.sync_error_type
+            )
+            logger.warning(
+                "诊断产物落盘/同步未完全成功: error=%s sync_error=%s",
+                result.error_type, result.sync_error_type,
+            )
 
 

@@ -152,6 +152,12 @@ class StepResult:
     assert_result: AssertResult | None = None
     error_message: str | None = None
     screenshots: list[str] = field(default_factory=list)
+    # ---- 诊断扩展（需求 16/18，缺省 None 时行为与既有完全一致）----
+    # 截图质量诊断结果（ScreenshotDiagnosis.to_dict()）；仅在启用截图诊断时填充。
+    screenshot_diagnosis: dict[str, Any] | None = None
+    # 步骤级诊断分类（如 STEP_TIMEOUT_THREAD_ALIVE / STEP_TIMEOUT_THREAD_STOPPED）；
+    # 超时清理后由 runner 填入，供报告下钻区分"线程已停"与"线程仍活"。
+    diagnostic: dict[str, Any] | None = None
 
 
 @dataclass
@@ -178,6 +184,15 @@ class SuiteResult:
     skipped: int
     started_at: datetime | None = None
     finished_at: datetime | None = None
+    # ---- 诊断产物落盘结果（需求 19，缺省 None 时行为与既有完全一致）----
+    # 诊断产物相对路径（写入报告目录），供 JSON 报告引用。
+    diagnostic_artifact_path: str | None = None
+    # 诊断产物完整性哈希（SHA256）。
+    diagnostic_artifact_hash: str | None = None
+    # 诊断产物落盘/同步是否成功；False 时表示本次运行不应判为完全成功（需求 19.5/19.6）。
+    diagnostic_artifact_ok: bool | None = None
+    # 落盘/同步失败时的原因（脱敏，仅类型/摘要）。
+    diagnostic_artifact_error: str | None = None
 
 
 @dataclass
@@ -193,3 +208,11 @@ class RunnerConfig:
     tags_filter: list[str] | None = None      # 按标签过滤用例
     priority_filter: list[Priority] | None = None  # 按优先级过滤
     record_retention: str = "failed_only"     # 录屏保留策略: all / failed_only / none
+    # ---- 诊断能力开关（需求 15/16/17/19，缺省关闭时行为与既有完全一致）----
+    device_readiness_check: bool = False       # 执行套件前做设备就绪只读预检（需求 15）
+    api_probe_enabled: bool = False            # 首个自然语言步骤前做模型 API 预检（需求 17）
+    screenshot_diagnostics_enabled: bool = False  # 对每张步骤截图做质量诊断（需求 16）
+    diagnostic_artifact_enabled: bool = False  # 落盘结构化诊断产物（需求 19）
+    api_key: str | None = None                 # 模型 API 密钥（仅用于预检，绝不落盘）
+    api_base_url: str | None = None            # 模型 API base_url（预检用）
+    api_model_name: str | None = None          # 模型名（预检用）

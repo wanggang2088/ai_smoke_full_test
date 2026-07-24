@@ -763,6 +763,147 @@ def _extract_business_goal(case_name: str, steps: list[dict]) -> str:
     return ""
 
 
+# ----------------------------------------------------------------------------
+# 生成阶段「点击 → 弹确认对话框 → 点确定」两步合并（消除 agent 越过中间态假负）
+# ----------------------------------------------------------------------------
+# 背景（真机实测，超小模式用例）：exec_mode==agent 时走 PhoneAgent.run 自治多步，
+# agent 拿到「点击 Mini Mode」指令后会一口气把弹出的确认对话框、点「确定」都做完
+# （agent_steps=2）。但用例把「点 Mini Mode → 断言弹出对话框」和「点确定 → 断言选中」
+# 拆成两个独立 step 各配中间态断言；等第一步结束截图做断言时，对话框已被 agent 关掉，
+# 断言「弹出对话框」必然 FAIL —— 这是假负（功能其实成功）。
+# 治本：把这一对「点击目标 + 瞬态确认态断言」与随后的「点确定/OK 确认」两步合并为
+# 一步，action 兼容性描述为「点击X，如弹出确认对话框则点击确定」，assertion 取最终态。
+# 保守优先：只做相邻两步一对一合并，命中任一保守边界即不合并、原样保留（宁漏勿错）。
+
+# prev 点击类动词（不区分大小写；@adb 直通步单独在 ADB_PASSTHROUGH_CMDS 判定排除）。
+_DIALOG_TAP_VERBS: tuple[str, ...] = ("点击", "tap", "click", "选择")
+
+# prev.assertion 命中「瞬态确认态」关键词（任一即认为该步只验证一个会被 agent
+# 顺手关掉的临时对话框 / 预览态）。
+_DIALOG_TRANSIENT_KEYWORDS: tuple[str, ...] = (
+    "对话框", "弹出", "确认框", "弹窗", "预览", "dialog", "确认对话",
+)
+
+# curr.action 命中「确认动作」关键词（任一即认为 curr 是「点确定/OK 确认」这一步）。
+_DIALOG_CONFIRM_KEYWORDS: tuple[str, ...] = ("确定", "确认", "ok")
+
+# curr.action 若含以下「新导航 / 新页面」动词，说明 curr 不是单纯确认（可能还带新
+# 跳转），命中即不合并（保守边界）。
+_DIALOG_CONFIRM_NAV_GUARDS: tuple[str, ...] = ("返回", "进入", "打开", "滑动")
+
+
+def _extract_tap_target_display(action: str) -> str:
+    """从点击 action 提取「展示用」目标名（保留大小写，仅取第一个引号对内容）。
+
+    与 :func:`_extract_tap_target_normalized`（归一化去空格小写、用于比较）不同，
+    本函数用于拼接合并后的可读 action，故保留原样。取不到引号目标时返回空串，由
+    调用方降级为「直接沿用 prev.action 全文 + 确认从句」。
+    """
+    for pat in (r"「([^」]+)」", r"“([^”]+)”", r'"([^"]+)"', r"'([^']+)'"):
+        m = re.search(pat, action or "")
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+    return ""
+
+
+def _is_dialog_confirm_pair(prev: dict, curr: dict) -> bool:
+    """判断相邻两步 (prev, curr) 是否为「点击→弹确认框 / 点确定确认」可合并对。
+
+    同时满足才返回 True（保守优先，任一不满足即不合并）：
+      1. prev / curr 都不是 @adb 直通指令；
+      2. prev.action 为点击类操作（含点击/tap/click/选择）；
+      3. prev.assertion 命中瞬态确认态关键词（对话框/弹出/预览等）；
+      4. curr.action 命中确认动作关键词（确定/确认/OK）；
+      5. curr.action 不含新导航/新页面动词（返回/进入/打开/滑动）。
+    """
+    prev_action = (prev.get("action") or "").strip()
+    curr_action = (curr.get("action") or "").strip()
+    prev_assertion = (prev.get("assertion") or "").strip()
+    if not prev_action or not curr_action:
+        return False
+    # 1) @adb 直通步不参与合并（物理指令由 runner 直接执行，无自治多步越界问题）。
+    if prev_action in ADB_PASSTHROUGH_CMDS or curr_action in ADB_PASSTHROUGH_CMDS:
+        return False
+    # 2) prev 必须是点击类操作。
+    prev_lower = prev_action.lower()
+    if not any(v.lower() in prev_lower for v in _DIALOG_TAP_VERBS):
+        return False
+    # 3) prev.assertion 必须含瞬态确认态关键词。
+    prev_assert_lower = prev_assertion.lower()
+    if not any(kw.lower() in prev_assert_lower for kw in _DIALOG_TRANSIENT_KEYWORDS):
+        return False
+    # 4) curr 必须是确认动作。
+    curr_lower = curr_action.lower()
+    if not any(kw in curr_lower for kw in _DIALOG_CONFIRM_KEYWORDS):
+        return False
+    # 5) curr 不得含新导航/新页面动词（否则 curr 非单纯确认，保守不合并）。
+    if any(nav in curr_action for nav in _DIALOG_CONFIRM_NAV_GUARDS):
+        return False
+    return True
+
+
+def merge_dialog_confirm_steps(steps: list[dict], case_name: str = "") -> list[dict]:
+    """合并「点击目标→弹确认对话框」+「点确定/OK 确认」两步为一步（agent 假负治本）。
+
+    仅对相邻两步做一对一合并，命中 :func:`_is_dialog_confirm_pair` 才合并：
+      - action：改写为兼容性描述「点击X，如弹出确认对话框则点击「确定」（OK）确认」，
+        X 取自 prev.action 引号内目标名；取不到则沿用 prev.action 全文再拼确认从句
+        （保证 action 非空）；
+      - assertion：取 curr.assertion（最终态断言，如「选项变为选中状态」）；curr.assertion
+        为空时保留 prev.assertion；
+      - timeout：两步 timeout 之和（保证总预算不变）；
+      - 其它字段：以 prev 为基底保留（status/idempotent/replay_ratio 等），仅覆盖
+        action/assertion/timeout。
+
+    保守边界（宁漏勿错，命中即不合并、原样保留两步）：
+      - 只做相邻两步一对一合并，合并结果不再参与后续链式合并（不吞三步以上）；
+      - prev 或 curr 任一为 @adb 直通指令 → 不合并；
+      - curr.action 除确认语义外还含新导航/新页面动词（返回/进入/打开/滑动）→ 不合并。
+
+    深拷贝入参、不就地修改；空列表 / 单步安全返回。
+
+    :param steps: :func:`_build_yaml_steps` 产出的 YAML step dict 列表。
+    :param case_name: 用例名（当前仅用于日志/未来扩展，判定不依赖它）。
+    :returns: 合并后的新 step 列表（原列表与其元素不被修改）。
+    """
+    if len(steps) < 2:
+        return [dict(s) for s in steps]
+
+    result: list[dict] = []
+    i = 0
+    n = len(steps)
+    while i < n:
+        if i + 1 < n and _is_dialog_confirm_pair(steps[i], steps[i + 1]):
+            prev = steps[i]
+            curr = steps[i + 1]
+            merged = dict(prev)  # 以 prev 为基底，保留 status/idempotent/replay_ratio 等
+            prev_action = (prev.get("action") or "").strip()
+            target = _extract_tap_target_display(prev_action)
+            if target:
+                merged_action = f"点击「{target}」，如弹出确认对话框则点击「确定」（OK）确认"
+            else:
+                base = prev_action.rstrip("，,。 、")
+                merged_action = (
+                    f"{base}，如弹出确认对话框则点击「确定」（OK）确认"
+                    if base
+                    else "点击目标，如弹出确认对话框则点击「确定」（OK）确认"
+                )
+            merged["action"] = merged_action
+            curr_assertion = (curr.get("assertion") or "").strip()
+            prev_assertion = (prev.get("assertion") or "").strip()
+            merged["assertion"] = curr_assertion if curr_assertion else prev_assertion
+            merged["timeout"] = (
+                prev.get("timeout", STEP_TIMEOUT_GESTURE)
+                + curr.get("timeout", STEP_TIMEOUT_GESTURE)
+            )
+            result.append(merged)
+            i += 2  # 跳过被合并的两步，合并结果不再参与链式合并（保守）
+        else:
+            result.append(dict(steps[i]))
+            i += 1
+    return result
+
+
 def apply_transient_panel_rule(steps: list[dict], case_name: str = "") -> list[dict]:
     """瞬态面板（音量等）确定性后处理：注入物理键入口 + 面板内步骤标 pending_review。
 
@@ -1224,6 +1365,13 @@ def build_case_yaml(
     yaml_steps = filter_noise_steps(yaml_steps, case_name)
     # ---- 最后一步业务验证增强（方案B-步骤6）：回桌面步骤自动补充业务目标验证----
     yaml_steps = enhance_last_step_business_verification(yaml_steps, case_name)
+    # ---- 生成阶段「点击→弹确认框 / 点确定」两步合并（仅 agent 模式）----
+    #      exec_mode==agent 时走自治多步，会一口气把确认框点掉、越过中间态断言致假负。
+    #      先算 is_agent，命中则合并弹框确认步；再用同一 is_agent 结果写 exec_mode，
+    #      避免顺序错乱 / 重复计算（replay 模式逐步停靠、不越中间态，故不合并）。
+    is_agent = detect_exploratory_pattern(yaml_steps, case_name)
+    if is_agent:
+        yaml_steps = merge_dialog_confirm_steps(yaml_steps, case_name)
     module = (args.module or "").strip()
     prio = (args.priority or DEFAULT_PRIORITY).strip().upper()
     level = priority_to_level(prio)
@@ -1261,7 +1409,7 @@ def build_case_yaml(
         "priority": prio,
         "status": PENDING_REVIEW,
         # 录制反推用例默认 replay；探索式操作（连续重复滑动/关键词命中）自动改 agent。
-        "exec_mode": "agent" if detect_exploratory_pattern(yaml_steps, case_name) else "replay",
+        "exec_mode": "agent" if is_agent else "replay",
         # 幂等回放开关（默认关闭）。幂等前置检查对 toggle/单选项有用，但会误判导航类
         # 步骤（看到目标页入口按钮就以为"已在目标页"）从而错跳导航导致连锁失败，
         # 故默认关。确有 toggle 残留态需求时，手动把对应用例改为 true（详见 runner._precheck_idempotent）。
@@ -1364,7 +1512,17 @@ def build_case_yaml_with_branches(
     # 录制反推用例默认 replay；探索式（连续重复滑动/关键词）自动改 agent（R5.2）。
     # 用 main_steps（主分支 steps，已完成 @adb 替换）做探索检测（与单平台版逻辑一致）。
     main_steps = case.get("steps") or []
-    case["exec_mode"] = "agent" if detect_exploratory_pattern(main_steps, case_name) else "replay"
+    is_agent = detect_exploratory_pattern(main_steps, case_name)
+    case["exec_mode"] = "agent" if is_agent else "replay"
+    # agent 模式：主分支 + 各平台分支 steps 同样做「点击→弹确认框 / 点确定」两步合并
+    #（与单 run-dir 路径逻辑一致）。agent 自治多步会一口气点掉确认框、越过中间态断言致假负，
+    # 故合并为一步；replay 逐步停靠不越中间态，故不合并。
+    if is_agent:
+        if case.get("steps"):
+            case["steps"] = merge_dialog_confirm_steps(case["steps"], case_name)
+        for entry in case.get("platform_branches", []) or []:
+            if entry.get("steps"):
+                entry["steps"] = merge_dialog_confirm_steps(entry["steps"], case_name)
     # 幂等回放默认关闭（与单 run-dir 路径一致；会误跳导航步骤，按需手动改 true）。
     case["idempotent_replay"] = False
 

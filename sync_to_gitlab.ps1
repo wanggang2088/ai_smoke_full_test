@@ -28,8 +28,8 @@ Write-Host "同步：$Src" -ForegroundColor Cyan
 Write-Host "  ->  $Dest" -ForegroundColor Cyan
 
 robocopy $Src $Dest /E `
-    /XD ".git" "__pycache__" "_record_runs" "_poc_runs" "test_results" ".pytest_cache" ".mypy_cache" "screenshots" "screenshots_marked" "*.egg-info" `
-    /XF "*.pyc" "*.pyo" ".env" "_run.log" `
+    /XD ".git" "__pycache__" "_record_runs" "_poc_runs" "test_results" ".pytest_cache" ".mypy_cache" "screenshots" "screenshots_marked" "*.egg-info" ".secrets" `
+    /XF "*.pyc" "*.pyo" ".env" "_run.log" "credentials.yaml" "credentials.local.yaml" `
     /NFL /NDL /NP
 
 if ($LASTEXITCODE -ge 8) {

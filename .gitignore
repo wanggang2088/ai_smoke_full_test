@@ -10,6 +10,9 @@ dist/
 
 # ===== 环境与密钥（务必不要入仓）=====
 .env
+.secrets/
+credentials.yaml
+credentials.local.yaml
 
 # ===== 录制 / 执行中间产物（仓库只入最终 cases.yaml）=====
 _record_runs/

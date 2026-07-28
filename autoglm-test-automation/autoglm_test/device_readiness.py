@@ -1,0 +1,361 @@
+"""DeviceReadinessChecker — 执行前设备就绪【只读】预检（需求 15）。
+
+关键边界（务必遵守）：本模块只做**只读**的门禁检查，**绝不执行任何设备恢复动作**。
+唤醒、亮屏、无密码解锁、跳过 OOBE、回桌面、常亮等恢复动作全部由**刷机插件**负责，
+本模块不做。因此：
+
+  * 需求 15.2（执行唤醒）/ 15.3（尝试无密码解锁）/ 15.4（执行回桌面动作）中的
+    "执行恢复动作"部分**不实现**；改为：只采集状态并判定，检测到未就绪就按分类快速失败。
+  * 15.4 的回桌面判定仅"只读校验前台是否为桌面窗口"（不发回桌面命令），前台非桌面→判未就绪。
+
+在首个 PhoneAgent 调用前，通过 adb 采集并记录：``sys.boot_completed``、屏幕交互状态、
+亮屏状态、Keyguard 状态、``device_provisioned``、``user_setup_complete``、当前前台
+Activity、当前前台 Window，随后判定分类并快速失败（不做恢复）。
+"""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+logger = logging.getLogger(__name__)
+
+# ---- 就绪判定分类 ----
+DEVICE_READY = "DEVICE_READY"          # 已达 Device_Ready：亮屏可交互、未锁屏、已过 OOBE、前台为桌面
+DEVICE_LOCKED = "DEVICE_LOCKED"        # Keyguard 锁定
+DEVICE_OOBE = "DEVICE_OOBE"            # 用户初始化未完成（device_provisioned / user_setup_complete）
+DEVICE_BLACK_SCREEN = "DEVICE_BLACK_SCREEN"  # 未亮屏 / 不可交互 / 截图诊断 True_Black_Screen
+DEVICE_NOT_HOME = "DEVICE_NOT_HOME"    # 前台窗口不是桌面（回桌面只读校验未通过）
+
+# 常见桌面（Launcher）包名/窗口关键字，用于只读校验前台是否为桌面窗口。
+_HOME_HINTS = (
+    "launcher",            # com.android.launcher3 / 各 OEM launcher 通用
+    "xoslauncher",         # 传音 XOS
+    "hioslauncher",        # 传音 HIOS
+    "itellauncher",        # 传音 itel
+    "trebuchet",           # AOSP/LineageOS
+    "nexuslauncher",       # Pixel
+    "com.miui.home",       # MIUI
+    "com.sec.android.app.launcher",  # 三星
+)
+
+# adb 命令默认超时（秒）——单条只读采集命令应很快返回。
+_ADB_CMD_TIMEOUT = 10
+
+
+@dataclass
+class DeviceReadinessResult:
+    """设备就绪只读预检结果。
+
+    记录每项原始采集值、最终分类和总耗时。因为本模块不做任何恢复动作，
+    故不记录"恢复动作 / 恢复后采集值"（它们不存在）。
+    """
+    ready: bool                                  # 是否达到 Device_Ready
+    classification: str                          # DEVICE_READY / DEVICE_LOCKED / ...
+    # ---- 原始采集值 ----
+    boot_completed: str | None = None            # sys.boot_completed 原始值（"1" 表示已完成）
+    screen_on: bool | None = None                # 是否亮屏
+    interactive: bool | None = None              # 屏幕是否可交互（Awake）
+    keyguard_locked: bool | None = None          # Keyguard 是否锁定
+    device_provisioned: str | None = None        # global device_provisioned 原始值
+    user_setup_complete: str | None = None       # secure user_setup_complete 原始值
+    foreground_activity: str | None = None       # 当前前台 Activity
+    foreground_window: str | None = None         # 当前前台 Window
+    is_home_foreground: bool | None = None        # 前台是否为桌面窗口（只读判定）
+    screenshot_diagnosis: str | None = None      # 若做了截图诊断，记录其分类
+    duration: float = 0.0                        # 预检总耗时（秒）
+    raw: dict[str, Any] = field(default_factory=dict)  # 原始命令输出留档
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ready": self.ready,
+            "classification": self.classification,
+            "boot_completed": self.boot_completed,
+            "screen_on": self.screen_on,
+            "interactive": self.interactive,
+            "keyguard_locked": self.keyguard_locked,
+            "device_provisioned": self.device_provisioned,
+            "user_setup_complete": self.user_setup_complete,
+            "foreground_activity": self.foreground_activity,
+            "foreground_window": self.foreground_window,
+            "is_home_foreground": self.is_home_foreground,
+            "screenshot_diagnosis": self.screenshot_diagnosis,
+            "duration": self.duration,
+            "raw": dict(self.raw),
+        }
+
+
+class DeviceReadinessChecker:
+    """设备就绪只读预检器（需求 15）。
+
+    Parameters
+    ----------
+    device_id:
+        ADB 设备序列号；None 时使用默认设备。
+    adb_runner:
+        可注入的 adb 执行函数 ``adb_runner(args: list[str]) -> str``（返回 stdout）。
+        缺省用内置 subprocess 实现。便于单测 mock，不依赖真机。
+    screenshot_diagnostics:
+        可选的截图诊断器（ScreenshotDiagnostics）；提供时结合 ``capture_png`` 做
+        True_Black_Screen 判定。
+    capture_png:
+        可选的截图函数 ``capture_png() -> bytes``（返回 PNG 字节）；与
+        ``screenshot_diagnostics`` 搭配用于黑屏诊断。二者缺一则跳过截图诊断，
+        仅按亮屏/交互状态判黑屏。
+    """
+
+    def __init__(
+        self,
+        device_id: str | None = None,
+        adb_runner: Callable[[list[str]], str] | None = None,
+        screenshot_diagnostics: Any | None = None,
+        capture_png: Callable[[], bytes] | None = None,
+    ) -> None:
+        self.device_id = device_id
+        self._adb_runner = adb_runner or self._default_adb_runner
+        self._diag = screenshot_diagnostics
+        self._capture_png = capture_png
+
+    # ------------------------------------------------------------------
+    # 采集 + 判定
+    # ------------------------------------------------------------------
+
+    def check(self) -> DeviceReadinessResult:
+        """采集设备状态并判定就绪分类（只读，不做恢复）。"""
+        start = time.time()
+        raw: dict[str, Any] = {}
+
+        boot_completed = self._safe("getprop_boot", lambda: self._getprop("sys.boot_completed"), raw)
+        power_dump = self._safe("dumpsys_power", lambda: self._adb(["shell", "dumpsys", "power"]), raw)
+        window_dump = self._safe("dumpsys_window", lambda: self._adb(["shell", "dumpsys", "window"]), raw)
+        activity_dump = self._safe(
+            "dumpsys_activity",
+            lambda: self._adb(["shell", "dumpsys", "activity", "activities"]),
+            raw,
+        )
+        device_provisioned = self._safe(
+            "device_provisioned",
+            lambda: self._adb(["shell", "settings", "get", "global", "device_provisioned"]),
+            raw,
+        )
+        user_setup_complete = self._safe(
+            "user_setup_complete",
+            lambda: self._adb(["shell", "settings", "get", "secure", "user_setup_complete"]),
+            raw,
+        )
+
+        screen_on = _parse_screen_on(power_dump)
+        interactive = _parse_interactive(power_dump)
+        keyguard_locked = _parse_keyguard_locked(window_dump)
+        foreground_activity = _parse_foreground_activity(activity_dump)
+        foreground_window = _parse_foreground_window(window_dump)
+        is_home = _is_home(foreground_activity) or _is_home(foreground_window)
+
+        # 截图黑屏诊断（可选）：仅在提供了 diagnostics + capture_png 时进行。
+        screenshot_diagnosis: str | None = None
+        if self._diag is not None and self._capture_png is not None:
+            screenshot_diagnosis = self._safe_diag(screen_on, interactive)
+            raw["screenshot_diagnosis"] = screenshot_diagnosis
+
+        result = DeviceReadinessResult(
+            ready=False,
+            classification=DEVICE_READY,
+            boot_completed=_clean(boot_completed),
+            screen_on=screen_on,
+            interactive=interactive,
+            keyguard_locked=keyguard_locked,
+            device_provisioned=_clean(device_provisioned),
+            user_setup_complete=_clean(user_setup_complete),
+            foreground_activity=foreground_activity,
+            foreground_window=foreground_window,
+            is_home_foreground=is_home,
+            screenshot_diagnosis=screenshot_diagnosis,
+            raw=raw,
+        )
+
+        # ---- 判定分类（只读快速失败，无恢复动作）----
+        # 顺序：Keyguard 锁定(15.5) → OOBE 未完成(15.6) → 黑屏(15.7) → 前台非桌面(15.8)。
+        black = (
+            screen_on is False
+            or interactive is False
+            or screenshot_diagnosis == "True_Black_Screen"
+        )
+        if keyguard_locked:
+            result.classification = DEVICE_LOCKED
+        elif _is_oobe(device_provisioned, user_setup_complete):
+            result.classification = DEVICE_OOBE
+        elif black:
+            result.classification = DEVICE_BLACK_SCREEN
+        elif is_home is False:
+            result.classification = DEVICE_NOT_HOME
+        else:
+            result.classification = DEVICE_READY
+            result.ready = True
+
+        result.duration = time.time() - start
+        logger.info(
+            "设备就绪只读预检: %s (screen_on=%s interactive=%s keyguard=%s "
+            "provisioned=%s setup=%s home=%s) 耗时=%.2fs",
+            result.classification, screen_on, interactive, keyguard_locked,
+            result.device_provisioned, result.user_setup_complete, is_home, result.duration,
+        )
+        return result
+
+    # ------------------------------------------------------------------
+    # 内部辅助
+    # ------------------------------------------------------------------
+
+    def _safe(self, key: str, fn: Callable[[], str], raw: dict[str, Any]) -> str:
+        """执行单项采集，异常降级为空串并留档（逐项独立降级，不中断整体预检）。"""
+        try:
+            out = fn()
+        except Exception as exc:  # noqa: BLE001 - 逐项降级
+            logger.warning("设备状态采集失败 [%s]: %s", key, exc)
+            raw[key] = f"<error: {exc}>"
+            return ""
+        raw[key] = out
+        return out
+
+    def _safe_diag(self, screen_on: bool | None, interactive: bool | None) -> str | None:
+        """调用截图诊断器判定黑屏（异常降级为 None，不影响其它判定）。"""
+        try:
+            png = self._capture_png()  # type: ignore[misc]
+            diag = self._diag.analyze(  # type: ignore[union-attr]
+                png, screen_on=screen_on, interactive=interactive
+            )
+            return getattr(diag, "classification", None)
+        except Exception as exc:  # noqa: BLE001 - 诊断失败不阻断预检
+            logger.warning("就绪预检截图诊断失败: %s", exc)
+            return None
+
+    def _getprop(self, prop: str) -> str:
+        return self._adb(["shell", "getprop", prop])
+
+    def _adb(self, args: list[str]) -> str:
+        return self._adb_runner(args)
+
+    def _default_adb_runner(self, args: list[str]) -> str:
+        cmd = ["adb"]
+        if self.device_id:
+            cmd.extend(["-s", self.device_id])
+        cmd.extend(args)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=_ADB_CMD_TIMEOUT, check=True
+        )
+        return (proc.stdout or "").strip()
+
+
+# ---------------------------------------------------------------------------
+# 纯函数解析器（无副作用，便于单测）
+# ---------------------------------------------------------------------------
+
+def _clean(text: str | None) -> str | None:
+    if text is None:
+        return None
+    t = text.strip()
+    return t or None
+
+
+def _parse_screen_on(power_dump: str) -> bool | None:
+    """从 dumpsys power 解析亮屏状态。解析不到返回 None。"""
+    if not power_dump:
+        return None
+    low = power_dump.lower()
+    # 优先 "Display Power: state=ON/OFF"
+    import re
+    m = re.search(r"display power:\s*state=(\w+)", low)
+    if m:
+        return m.group(1) == "on"
+    # 次选 mScreenOn=true/false
+    m = re.search(r"mscreenon=(true|false)", low)
+    if m:
+        return m.group(1) == "true"
+    return None
+
+
+def _parse_interactive(power_dump: str) -> bool | None:
+    """从 dumpsys power 解析屏幕是否可交互（Awake）。解析不到返回 None。"""
+    if not power_dump:
+        return None
+    low = power_dump.lower()
+    import re
+    m = re.search(r"mwakefulness=(\w+)", low)
+    if m:
+        return m.group(1) == "awake"
+    m = re.search(r"minteractive=(true|false)", low)
+    if m:
+        return m.group(1) == "true"
+    return None
+
+
+def _parse_keyguard_locked(window_dump: str) -> bool | None:
+    """从 dumpsys window 解析 Keyguard 是否锁定。解析不到返回 None。"""
+    if not window_dump:
+        return None
+    low = window_dump.lower()
+    import re
+    for pat in (
+        r"mshowinglockscreen=(true|false)",
+        r"keyguardshowing=(true|false)",
+        r"isstatusbarkeyguard=(true|false)",
+        r"mkeyguardshowing=(true|false)",
+    ):
+        m = re.search(pat, low)
+        if m:
+            return m.group(1) == "true"
+    return None
+
+
+def _parse_foreground_activity(activity_dump: str) -> str | None:
+    """从 dumpsys activity activities 解析当前前台 Activity。"""
+    if not activity_dump:
+        return None
+    import re
+    for pat in (r"mResumedActivity[^\n]*\{[^}]*\s+([^\s}]+/[^\s}]+)",
+                r"ResumedActivity[^\n]*\s+([^\s}]+/[^\s}]+)",
+                r"topResumedActivity[^\n]*\s+([^\s}]+/[^\s}]+)"):
+        m = re.search(pat, activity_dump)
+        if m:
+            return m.group(1).strip()
+    return None
+
+
+def _parse_foreground_window(window_dump: str) -> str | None:
+    """从 dumpsys window 解析当前前台/焦点 Window。"""
+    if not window_dump:
+        return None
+    import re
+    for pat in (r"mCurrentFocus=Window\{[^}]*\s+([^\s}]+)\}",
+                r"mCurrentFocus=[^\n]*\s+([^\s}]+/[^\s}]+)",
+                r"mFocusedWindow=Window\{[^}]*\s+([^\s}]+)\}",
+                r"mFocusedApp=[^\n]*\s+([^\s}]+/[^\s}]+)"):
+        m = re.search(pat, window_dump)
+        if m:
+            return m.group(1).strip()
+    return None
+
+
+def _is_home(name: str | None) -> bool | None:
+    """只读判定给定 Activity/Window 名是否为桌面窗口。name 为 None 时返回 None。"""
+    if name is None:
+        return None
+    low = name.lower()
+    return any(h in low for h in _HOME_HINTS)
+
+
+def _is_oobe(device_provisioned: str | None, user_setup_complete: str | None) -> bool:
+    """判定是否处于 OOBE（用户初始化未完成）。
+
+    device_provisioned != 1 或 user_setup_complete != 1 视为 OOBE 未完成。
+    值为 None（采集失败）时保守地**不**判 OOBE，避免误拦（交由其它分类兜底）。
+    """
+    prov = _clean(device_provisioned)
+    setup = _clean(user_setup_complete)
+    if prov is not None and prov != "1":
+        return True
+    if setup is not None and setup != "1":
+        return True
+    return False

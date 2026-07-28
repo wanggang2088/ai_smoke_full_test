@@ -1,0 +1,249 @@
+"""ScreenshotDiagnostics - 截图质量诊断器（需求 16）。
+
+只读诊断：计算 PNG 质量指标并结合设备亮屏/交互状态区分真实黑屏与截图链路异常。
+绝不执行任何设备恢复动作；重新截图仅通过注入的 recapture 回调完成。
+"""
+from __future__ import annotations
+
+import hashlib
+import logging
+import struct
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+logger = logging.getLogger(__name__)
+
+OK = "OK"
+SCREENCAP_LINK_ERROR = "Screencap_Link_Error"
+TRUE_BLACK_SCREEN = "True_Black_Screen"
+BLACK_FRAME_AMBIGUOUS = "BLACK_FRAME_AMBIGUOUS"
+UNCHANGED_FRAME_AFTER_ACTION = "UNCHANGED_FRAME_AFTER_ACTION"
+
+NEAR_BLACK_LUMA = 16
+NEAR_BLACK_RATIO = 0.99
+AVG_LUMA_MAX = 5
+MAX_LUMA_MAX = 16
+
+@dataclass
+class ScreenshotDiagnosis:
+    """单张截图诊断结果。"""
+    classification: str
+    width: int | None = None
+    height: int | None = None
+    file_bytes: int = 0
+    avg_luma: float | None = None
+    max_luma: int | None = None
+    near_black_ratio: float | None = None
+    image_hash: str | None = None
+    consecutive_identical_frames: int = 0
+    failed_stage: str | None = None
+    error_type: str | None = None
+    needs_manual_analysis: bool = False
+    recaptured: bool = False
+    screen_on: bool | None = None
+    interactive: bool | None = None
+    events: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "classification": self.classification,
+            "width": self.width,
+            "height": self.height,
+            "file_bytes": self.file_bytes,
+            "avg_luma": self.avg_luma,
+            "max_luma": self.max_luma,
+            "near_black_ratio": self.near_black_ratio,
+            "image_hash": self.image_hash,
+            "consecutive_identical_frames": self.consecutive_identical_frames,
+            "failed_stage": self.failed_stage,
+            "error_type": self.error_type,
+            "needs_manual_analysis": self.needs_manual_analysis,
+            "recaptured": self.recaptured,
+            "screen_on": self.screen_on,
+            "interactive": self.interactive,
+            "events": list(self.events),
+        }
+
+@dataclass
+class _Metrics:
+    """PNG 解码后的质量指标（内部用）。"""
+    width: int
+    height: int
+    avg_luma: float
+    max_luma: int
+    near_black_ratio: float
+    image_hash: str
+
+
+class ScreencapDecodeError(Exception):
+    """PNG 解码 / 元数据校验失败（内部用，携带失败环节与原始错误类型）。"""
+
+    def __init__(self, stage: str, error_type: str, message: str = "") -> None:
+        super().__init__(message or f"{stage}: {error_type}")
+        self.stage = stage
+        self.error_type = error_type
+
+class ScreenshotDiagnostics:
+    """截图质量诊断器（需求 16）。可注入 recapture 回调用于 BLACK_FRAME_AMBIGUOUS 重新截图。"""
+
+    def __init__(self, recapture: Callable[[], bytes] | None = None) -> None:
+        self._recapture = recapture
+        self._prev_hash: str | None = None
+        self._consecutive: int = 0
+        self._action_since_last_frame: bool = False
+
+    def record_action(self, success: bool = True) -> None:
+        """记录一次 adb 动作结果。仅成功动作用于 UNCHANGED_FRAME_AFTER_ACTION 判定。"""
+        if success:
+            self._action_since_last_frame = True
+
+    def analyze(
+        self,
+        png_bytes: bytes | None,
+        screen_on: bool | None = None,
+        interactive: bool | None = None,
+        capture_error: BaseException | str | None = None,
+    ) -> ScreenshotDiagnosis:
+        """分析一张截图并返回诊断结果。"""
+        if capture_error is not None:
+            return self._link_error("adb_capture", _type_name(capture_error),
+                                        len(png_bytes) if png_bytes else 0, screen_on, interactive)
+        if not png_bytes:
+            return self._link_error("empty_png", "EmptyPNG", 0, screen_on, interactive)
+        try:
+            metrics = self._decode(png_bytes)
+        except ScreencapDecodeError as exc:
+            return self._link_error(exc.stage, exc.error_type, len(png_bytes), screen_on, interactive)
+        consecutive, unchanged_after_action = self._track_frame(metrics.image_hash)
+        diag = ScreenshotDiagnosis(
+            classification=OK, width=metrics.width, height=metrics.height,
+            file_bytes=len(png_bytes), avg_luma=metrics.avg_luma, max_luma=metrics.max_luma,
+            near_black_ratio=metrics.near_black_ratio, image_hash=metrics.image_hash,
+            consecutive_identical_frames=consecutive, screen_on=screen_on, interactive=interactive,
+        )
+        if unchanged_after_action:
+            diag.events.append(UNCHANGED_FRAME_AFTER_ACTION)
+        if _is_near_black(metrics):
+            device_awake = (screen_on is True) and (interactive is True)
+            if not device_awake:
+                diag.classification = TRUE_BLACK_SCREEN
+            else:
+                diag.classification = BLACK_FRAME_AMBIGUOUS
+                self._maybe_recapture(diag, screen_on, interactive)
+        return diag
+
+    def _maybe_recapture(
+        self, diag: ScreenshotDiagnosis, screen_on: bool | None, interactive: bool | None
+    ) -> None:
+        """BLACK_FRAME_AMBIGUOUS：触发一次重新截图，仍近黑则 needs_manual_analysis=True。"""
+        if self._recapture is None:
+            return
+        try:
+            png2 = self._recapture()
+        except Exception as exc: # noqa: BLE001
+            logger.warning("BLACK_FRAME_AMBIGUOUS 重新截图失败: %s", exc)
+            return
+        diag.recaptured = True
+        if not png2:
+            return
+        try:
+            metrics2 = self._decode(png2)
+        except ScreencapDecodeError as exc:
+            logger.warning("重新截图解码失败: %s", exc)
+            return
+        if _is_near_black(metrics2):
+            diag.needs_manual_analysis = True
+
+    def _track_frame(self, image_hash: str) -> tuple[int, bool]:
+        """更新连续相同帧计数，返回 (连续相同帧数量, 是否 UNCHANGED_FRAME_AFTER_ACTION)。"""
+        unchanged_after_action = False
+        if self._prev_hash is not None and image_hash == self._prev_hash:
+            self._consecutive += 1
+            if self._action_since_last_frame:
+                unchanged_after_action = True
+        else:
+            self._consecutive = 0
+        self._prev_hash = image_hash
+        self._action_since_last_frame = False
+        return self._consecutive, unchanged_after_action
+
+    def _link_error(
+        self, stage: str, error_type: str, file_bytes: int,
+        screen_on: bool | None, interactive: bool | None,
+    ) -> ScreenshotDiagnosis:
+        """构造 Screencap_Link_Error 诊断结果。链路失败不参与连续帧追踪。"""
+        logger.warning("截图链路异常: stage=%s error_type=%s", stage, error_type)
+        return ScreenshotDiagnosis(
+            classification=SCREENCAP_LINK_ERROR, file_bytes=file_bytes,
+            failed_stage=stage, error_type=error_type,
+            screen_on=screen_on, interactive=interactive,
+        )
+
+    @staticmethod
+    def _decode(png_bytes: bytes) -> _Metrics:
+        """用 Pillow 解码 PNG 为灰度算指标；校验解码尺寸与 PNG IHDR 元数据一致。"""
+        meta_size = _read_ihdr_size(png_bytes)
+        try:
+            import io
+            from PIL import Image
+            with Image.open(io.BytesIO(png_bytes)) as im:
+                im.load()
+                width, height = im.size
+                gray = im.convert("L")
+                raw = gray.tobytes()
+        except ScreencapDecodeError:
+            raise
+        except Exception as exc: # noqa: BLE001
+            raise ScreencapDecodeError("decode", _type_name(exc), str(exc)) from exc
+        if meta_size is not None and meta_size != (width, height):
+            raise ScreencapDecodeError("metadata_mismatch", "SizeMismatch",
+                f"IHDR 尺寸 {meta_size} 与解码尺寸 {(width, height)} 不一致")
+        total = len(raw)
+        if total == 0:
+            raise ScreencapDecodeError("decode", "EmptyPixels", "解码后无像素")
+        near_black = 0
+        max_luma = 0
+        luma_sum = 0
+        for b in raw:
+            luma_sum += b
+            if b > max_luma:
+                max_luma = b
+            if b <= NEAR_BLACK_LUMA:
+                near_black += 1
+        avg_luma = luma_sum / total
+        near_black_ratio = near_black / total
+        image_hash = hashlib.sha256(raw).hexdigest()
+        return _Metrics(width=width, height=height, avg_luma=avg_luma,
+                                max_luma=max_luma, near_black_ratio=near_black_ratio, image_hash=image_hash)
+
+
+def _is_near_black(metrics: _Metrics) -> bool:
+    """图像质量指标是否满足近黑条件（需求 16.5）。"""
+    return (
+        metrics.avg_luma <= AVG_LUMA_MAX
+        and metrics.max_luma <= MAX_LUMA_MAX
+        and metrics.near_black_ratio >= NEAR_BLACK_RATIO
+    )
+
+
+def _read_ihdr_size(png_bytes: bytes) -> tuple[int, int] | None:
+    """从 PNG 字节的 IHDR 块解析 (width, height)。非法/非 PNG 返回 None。"""
+    sig = b"\x89PNG\r\n\x1a\n"
+    if len(png_bytes) < 24 or png_bytes[:8] != sig:
+        return None
+    if png_bytes[12:16] != b"IHDR":
+        return None
+    try:
+        width, height = struct.unpack(">II", png_bytes[16:24])
+    except struct.error:
+        return None
+    return width, height
+
+
+def _type_name(err: BaseException | str | None) -> str:
+    """取异常类型名（脱敏：只记类型，不记消息里的敏感值）。"""
+    if err is None:
+        return "Unknown"
+    if isinstance(err, str):
+        return err
+    return type(err).__name__

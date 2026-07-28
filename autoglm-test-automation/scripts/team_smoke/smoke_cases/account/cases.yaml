@@ -1,0 +1,121 @@
+
+# ============================================================================
+# 登录场景示例套件
+# ----------------------------------------------------------------------------
+# 演示「@case: 子用例引用 + ${SECRETS.x.y} 凭证变量替换」的组合用法。
+#
+# 原理（runner.py 已实现，零额外加载）：
+#   1) ${SECRETS.namespace.field} 在 _execute_step 入口替换；
+#      凭证从 .secrets/credentials.yaml 的 accounts.<namespace>.<field> 取值，
+#      文件查找顺序：套件文件同目录 .secrets/ → 向上逐级目录的 .secrets/。
+#   2) action: "@case:<case_id>" 在 runner 内联展开引用用例的 steps
+#      （不执行其 setup/teardown，避免循环），子用例必须与业务用例放在同一份 cases.yaml。
+#
+# 使用前置：
+#   1) 把 .secrets/credentials.example.yaml 复制为 .secrets/credentials.yaml，
+#      把 system_shared.username / password 填成真实账号密码（credentials.yaml 在 .gitignore 里）。
+#   2) 凭证用完/到期/被禁后只更新 credentials.yaml，本文件不用动。
+# ============================================================================
+
+suite:
+  name: 账号登录场景示例
+  description: 演示带登录的业务用例如何复用「登录子用例 + SECRETS 变量替换」
+  setup:
+  - action: "@adb:home"
+  teardown:
+  - action: "@adb:home"
+
+cases:
+
+# ---------------------------------------------------------------------------
+# 1) 登录子用例：被业务用例通过 @case: 引用，不直接进过滤后的执行集
+#    （加 tag 'internal' + priority P3，方便用 --priority P0 过滤跑业务用例时不会单独执行它）
+# ---------------------------------------------------------------------------
+- id: SF-202506-LOGIN01-01
+  name: 登录系统共享账号(login_system_shared)
+  module: account
+  responsibility_field: 账号
+  dept_l3: 账号开发部
+  dept_l2: 系统应用开发部
+  level: L2
+  tags:
+  - internal
+  - login
+  smoke_eligible: false           # 不进入冒烟集，只做被引用的子用例
+  smoke_approved: false
+  device: real_device_only
+  priority: P3
+  status: pending_review
+  timeout: 180
+  setup:
+  - action: "@adb:home"
+  steps:
+  - action: 打开"账号中心"应用
+    assertion: 进入账号中心首页
+  - action: 点击"登录"按钮
+    assertion: 进入登录页面
+  - action: 在用户名/手机号输入框中输入 ${SECRETS.system_shared.username}
+    assertion: 用户名输入框已显示输入的内容
+  - action: 在密码输入框中输入 ${SECRETS.system_shared.password}
+    assertion: 密码输入框已显示掩码字符
+  - action: 勾选"我已阅读并同意用户协议"复选框（如果存在）
+  - action: 点击"登录"按钮
+    assertion: 登录成功，回到账号中心首页并显示已登录用户信息
+  teardown: []                    # 不归位，业务用例继续在登录态下操作
+
+# ---------------------------------------------------------------------------
+# 2) 业务用例：进入云空间页面（依赖登录态）
+#    setup 阶段先跑登录子用例，登录完成后 steps 即可在登录态下操作业务功能
+# ---------------------------------------------------------------------------
+- id: SF-202506-CLOUDSP-01
+  name: 云空间-上传文件入口可见
+  module: account
+  responsibility_field: 账号
+  dept_l3: 账号开发部
+  dept_l2: 系统应用开发部
+  level: L1
+  tags:
+  - 云空间
+  - 登录态
+  smoke_eligible: true
+  smoke_approved: false
+  device: real_device_only
+  priority: P0
+  status: pending_review
+  timeout: 240
+  setup:
+  - action: "@case:SF-202506-LOGIN01-01"   # 先跑登录子用例
+  steps:
+  - action: 在账号中心首页找到并点击"云空间"入口
+    assertion: 进入云空间页面，页面标题显示"云空间"
+  - action: 查看页面是否有"上传文件"按钮或图标
+    assertion: 页面显示"上传文件"按钮且可点击
+  teardown:
+  - action: "@adb:home"
+
+# ---------------------------------------------------------------------------
+# 3) 业务用例：账号中心查看已登录用户信息（同样复用登录子用例）
+# ---------------------------------------------------------------------------
+- id: SF-202506-ACCT01-01
+  name: 账号中心-显示已登录用户名
+  module: account
+  responsibility_field: 账号
+  dept_l3: 账号开发部
+  dept_l2: 系统应用开发部
+  level: L1
+  tags:
+  - 账号中心
+  - 登录态
+  smoke_eligible: true
+  smoke_approved: false
+  device: real_device_only
+  priority: P0
+  status: pending_review
+  timeout: 180
+  setup:
+  - action: "@case:SF-202506-LOGIN01-01"   # 复用同一个登录子用例
+  steps:
+  - action: 查看账号中心首页"用户信息"区域
+    assertion: 显示当前已登录的手机号或脱敏用户名（前 3 位 + **** + 后 4 位）
+  teardown:
+  - action: "@adb:home"

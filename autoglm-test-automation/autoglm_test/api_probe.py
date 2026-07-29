@@ -7,6 +7,11 @@ config 缺失 / DNS / 连接 / 超时 / TLS / 鉴权(401,403) / 限流(429) / �
 因此分类前先对异常做「根因解包」（URLError.reason），按根因分类并记录根因类型名、
 socket 错误码（errno/winerror）、Windows 常见错误码提示、目标端点与当前生效代理配置。
 
+TLS 栈对齐：默认 requester 的 TLS 上下文优先复用 certifi 的 CA bundle，与真实模型
+调用（openai SDK / httpx，默认信任 certifi）保持同一套证书信任链，避免「预检用系统
+CA 校验失败、真实调用用 certifi 却能连通」的 TLS 假失败误拦门禁；certifi 不可用时
+回退系统默认 CA，并在日志中记录实际使用的 CA 来源（不含任何凭证）。
+
 脱敏：绝不记录 api_key、授权头、令牌或请求正文中的敏感值，仅记录 Host、状态码、
 阶段结果、异常类型/错误码和耗时；输出前再做一次 api_key 防御性替换，代理 URL 里的
 用户名密码一律剥离。
@@ -215,16 +220,44 @@ def _default_resolver(host: str) -> None:
     socket.getaddrinfo(host, None)
 
 
+def _build_probe_ssl_context() -> ssl.SSLContext:
+    """构建预检 TLS 上下文，优先复用 certifi 的 CA bundle（与真实模型栈对齐）。
+
+    根因：真实模型调用走 openai SDK（底层 httpx），默认信任 certifi 的 CA 包；
+    而预检默认走 urllib，信任的是 Python/OpenSSL 编译期配置的系统 CA。两套 CA 来源
+    不一致时，会出现「预检 TLS 校验失败、真实调用却能连通」的错配，导致门禁假失败误拦。
+    这里让预检优先用 certifi，与真实调用信任同一套证书；certifi 不可用时回退系统默认 CA。
+
+    脱敏：只记录 CA 来源（certifi/system）与 certifi 路径（非密钥），不涉及任何凭证。
+    """
+    try:
+        import certifi
+        cafile = certifi.where()
+        ctx = ssl.create_default_context(cafile=cafile)
+        logger.info("模型 API 预检 TLS: 使用 certifi CA（与真实模型栈对齐）cafile=%s", cafile)
+        return ctx
+    except Exception as exc:  # noqa: BLE001 - certifi 缺失/加载失败回退系统 CA，不阻断预检
+        logger.info(
+            "模型 API 预检 TLS: certifi 不可用（%s），回退系统默认 CA（可能与真实模型栈不一致）",
+            _type_name(exc),
+        )
+        return ssl.create_default_context()
+
+
 def _default_requester(url: str, api_key: str, model_name: str, timeout: float) -> _HTTPStatus:
     """默认请求：对 base_url 发一次最小 GET，返回 HTTP 状态码（脱敏，不读正文）。
 
     用 urllib，Authorization 头只在请求内使用、绝不记录。TLS 失败抛 ssl.SSLError，
     连接失败抛 URLError/socket 异常，HTTP 错误码经 HTTPError 转为状态码返回。
+
+    TLS 上下文优先复用 certifi 的 CA bundle（与真实模型栈 openai/httpx 对齐），
+    避免「预检用系统 CA 校验失败、真实调用用 certifi 却能连通」的假失败误拦。
     """
+    context = _build_probe_ssl_context()
     req = urllib.request.Request(url, method="GET")
     req.add_header("Authorization", f"Bearer {api_key}")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=context) as resp:
             return _HTTPStatus(resp.status)
     except urllib.error.HTTPError as exc:
         return _HTTPStatus(exc.code)

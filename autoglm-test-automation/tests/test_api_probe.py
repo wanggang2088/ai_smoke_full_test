@@ -21,6 +21,7 @@ from autoglm_test.api_probe import (
     API_TLS_ERROR,
     APIProbe,
     _HTTPStatus,
+    _build_probe_ssl_context,
 )
 
 
@@ -244,3 +245,40 @@ class TestFailureDiagnostics:
         r = _probe(resolver_exc=socket.gaierror(11001, "getaddrinfo failed")).probe()
         assert r.classification == API_DNS_ERROR
         assert "11001" in r.detail
+
+
+class TestProbeTLSContextAlignment:
+    """预检 TLS 上下文与真实模型栈（openai/httpx→certifi）对齐（避免 TLS 假失败误拦）。"""
+
+    def test_uses_certifi_ca_when_available(self, caplog):
+        """certifi 可用时：返回可用 SSLContext，并在日志记录用了 certifi CA（不含凭证）。"""
+        certifi = pytest.importorskip("certifi")
+        with caplog.at_level(logging.INFO, logger="autoglm_test.api_probe"):
+            ctx = _build_probe_ssl_context()
+        assert isinstance(ctx, ssl.SSLContext)
+        assert "certifi" in caplog.text
+        assert certifi.where() in caplog.text
+
+    def test_falls_back_to_system_ca_when_certifi_missing(self, monkeypatch, caplog):
+        """certifi 不可用时：回退系统默认 CA，仍返回可用 SSLContext 并记录回退（不崩）。"""
+        import builtins
+
+        real_import = builtins.__import__
+
+        def _fake_import(name, *args, **kwargs):
+            if name == "certifi":
+                raise ImportError("certifi not installed")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", _fake_import)
+        with caplog.at_level(logging.INFO, logger="autoglm_test.api_probe"):
+            ctx = _build_probe_ssl_context()
+        assert isinstance(ctx, ssl.SSLContext)
+        assert "回退系统默认 CA" in caplog.text
+
+    def test_context_log_has_no_api_key(self, caplog):
+        """TLS 上下文构建日志只记录 CA 来源，绝不涉及任何密钥。"""
+        with caplog.at_level(logging.INFO, logger="autoglm_test.api_probe"):
+            _build_probe_ssl_context()
+        assert "Bearer" not in caplog.text
+        assert "api_key" not in caplog.text

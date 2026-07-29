@@ -41,11 +41,18 @@ _SYSTEM_PROMPT = (
 )
 
 # 视觉断言裁判默认模型与输出上限。
-# 默认用通用视觉理解模型 glm-4.5v（可用环境变量 AUTOGLM_ASSERT_MODEL 覆盖），
+# 默认用【非推理型】视觉理解模型 glm-4.6v-flash（可用环境变量 AUTOGLM_ASSERT_MODEL 覆盖），
 # 而非执行用的 autoglm-phone —— 后者是动作 Agent，当裁判会跑题/复读/超时。
-_DEFAULT_ASSERT_MODEL = "glm-4.5v"
+#
+# 为什么不用 glm-4.5v 作默认：它是【推理型】模型，会把思考过程放 reasoning_content、
+# 最终答案才放 content。配合下方较小的 max_tokens，思考过程会把额度吃光导致 content
+# 返回【空串】→ 断言解析全线失败 → 大面积「降级放行（需人工复核）」。
+# glm-4.6v-flash 直接输出 JSON、不耗 token 思考，更快更稳。
+_DEFAULT_ASSERT_MODEL = "glm-4.6v-flash"
 # 断言只需输出一行 JSON（含简短证据），限制 max_tokens 防止模型啰嗦/复读把单步拖到几十秒导致超时。
-_DEFAULT_ASSERT_MAX_TOKENS = 400
+# 从 400 提到 1200：给「万一被配成推理型模型」留出思考空间，避免 content 被截空
+# （非推理模型只输出一行 JSON，不会真的用满，不影响耗时）。
+_DEFAULT_ASSERT_MAX_TOKENS = 1200
 
 # ---- 限流/瞬时错误自动重试（解决裁判模型 429「访问量过大」导致断言/幂等前置大面积降级）----
 # 裁判模型在并发高时常返回 429（智谱 code 1305「该模型当前访问量过大」）。单次调用一遇
@@ -221,6 +228,15 @@ def _parse_response(raw_content: str, assertion: str) -> AssertResult:
     对 confidence 做 clamp 处理，确保在 [0.0, 1.0] 范围内。
     完全无法提取结果时抛出 AssertionCheckError。
     """
+    # 空内容单独成一类错误：与「返回了但格式不对」区分开，否则日志里两者文案一样、
+    # 无法判断是模型被截断（max_tokens/推理型）还是提示词没约束住格式。
+    if not str(raw_content or "").strip():
+        raise AssertionCheckError(
+            "模型返回空内容（未拿到任何文本）：常见于推理型裁判模型把 max_tokens 用于思考、"
+            "content 被截断为空；请确认 AUTOGLM_ASSERT_MODEL 是否为非推理模型"
+            "（如 glm-4.6v-flash）或增大 max_tokens"
+        )
+
     try:
         result = _extract_result_dict(raw_content)
     except ValueError as exc:
@@ -338,6 +354,26 @@ class VisionJudgeClient:
                 )
                 msg = resp.choices[0].message
                 content = getattr(msg, "content", None) or ""
+                # 推理型模型（如 glm-4.5v）把思考过程放 reasoning_content、答案放 content；
+                # 若 max_tokens 被思考吃光，content 会是空串。此时回落读 reasoning_content —
+                # 里面通常已含判定结论，配合 _extract_result_dict 的中文结论兜底仍可救回，
+                # 避免「模型返回空内容」直接导致断言降级放行。
+                if not str(content).strip():
+                    reasoning = getattr(msg, "reasoning_content", None) or ""
+                    if str(reasoning).strip():
+                        logger.warning(
+                            "断言裁判 content 为空（疑似推理型模型 %s 的思考占满 max_tokens=%s），"
+                            "回落使用 reasoning_content 解析",
+                            self.model, self.max_tokens,
+                        )
+                        content = reasoning
+                    else:
+                        logger.warning(
+                            "断言裁判返回空内容（model=%s, max_tokens=%s, finish_reason=%s）："
+                            "content 与 reasoning_content 均为空",
+                            self.model, self.max_tokens,
+                            getattr(resp.choices[0], "finish_reason", None),
+                        )
                 return _JudgeResponse(str(content))
             except Exception as exc:  # noqa: BLE001 - 统一判定是否可重试
                 last_exc = exc

@@ -386,11 +386,13 @@ class TestEmptyContentFallback:
 
 
 class TestDefaultAssertModelIsNonReasoning:
-    def test_default_model_is_flash(self):
-        """默认裁判模型必须是非推理型，避免思考吃光 max_tokens 导致 content 空。"""
+    def test_default_model_is_non_reasoning_paid_tier(self):
+        """默认裁判模型：非推理型（避免 content 空）且非免费档（避免共享池 429）。"""
         from autoglm_test.assertion import _DEFAULT_ASSERT_MODEL
 
-        assert _DEFAULT_ASSERT_MODEL == "glm-4.6v-flash"
+        assert _DEFAULT_ASSERT_MODEL == "glm-4.6v-flashx"
+        # flash（无 x）是完全免费档，共享池并发配额极低，不可作默认
+        assert not _DEFAULT_ASSERT_MODEL.endswith("-flash")
 
     def test_max_tokens_has_headroom(self):
         """max_tokens 要留余量，防止万一配成推理型模型时 content 被截空。"""

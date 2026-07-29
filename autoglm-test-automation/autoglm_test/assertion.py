@@ -41,14 +41,18 @@ _SYSTEM_PROMPT = (
 )
 
 # 视觉断言裁判默认模型与输出上限。
-# 默认用【非推理型】视觉理解模型 glm-4.6v-flash（可用环境变量 AUTOGLM_ASSERT_MODEL 覆盖），
-# 而非执行用的 autoglm-phone —— 后者是动作 Agent，当裁判会跑题/复读/超时。
+# 默认用【非推理型 + 付费档】视觉理解模型 glm-4.6v-flashx
+# （可用环境变量 AUTOGLM_ASSERT_MODEL 覆盖），而非执行用的 autoglm-phone
+# —— 后者是动作 Agent，当裁判会跑题/复读/超时。
 #
-# 为什么不用 glm-4.5v 作默认：它是【推理型】模型，会把思考过程放 reasoning_content、
-# 最终答案才放 content。配合下方较小的 max_tokens，思考过程会把额度吃光导致 content
-# 返回【空串】→ 断言解析全线失败 → 大面积「降级放行（需人工复核）」。
-# glm-4.6v-flash 直接输出 JSON、不耗 token 思考，更快更稳。
-_DEFAULT_ASSERT_MODEL = "glm-4.6v-flash"
+# 为什么不用 glm-4.5v：它是【推理型】模型，思考过程放 reasoning_content、答案才放 content。
+# 配合下方 max_tokens，思考会把额度吃光导致 content 返回【空串】→ 断言解析全线失败
+# → 大面积「降级放行（需人工复核）」。
+#
+# 为什么不用 glm-4.6v-flash：flash 后缀是【完全免费】档，走共享池、并发配额极低，
+# 多机 × 多手机并发时密集触发 429「该模型当前访问量过大」→ 断言退化/幂等前置失灵。
+# flashx 是轻量高速【付费】档，有独立配额，同样非推理、直出 JSON，成本也低。
+_DEFAULT_ASSERT_MODEL = "glm-4.6v-flashx"
 # 断言只需输出一行 JSON（含简短证据），限制 max_tokens 防止模型啰嗦/复读把单步拖到几十秒导致超时。
 # 从 400 提到 1200：给「万一被配成推理型模型」留出思考空间，避免 content 被截空
 # （非推理模型只输出一行 JSON，不会真的用满，不影响耗时）。

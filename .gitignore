@@ -10,9 +10,13 @@ dist/
 
 # ===== 环境与密钥（务必不要入仓）=====
 .env
+.env.keys
 .secrets/
 credentials.yaml
 credentials.local.yaml
+# 例外：加密后的 key 池允许入库（KEY 为 enc:v1: 密文，运维只能通过仓库分发时用）
+!.env.keys.enc
+!**/.env.keys.enc
 
 # ===== 录制 / 执行中间产物（仓库只入最终 cases.yaml）=====
 _record_runs/

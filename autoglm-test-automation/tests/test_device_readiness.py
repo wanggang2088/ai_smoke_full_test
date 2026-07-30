@@ -18,8 +18,10 @@ from autoglm_test.device_readiness import (
     DEVICE_NOT_HOME,
     DEVICE_OOBE,
     DEVICE_READY,
+    ENV_READINESS_TOLERATE,
     DeviceReadinessChecker,
     DeviceReadinessResult,
+    parse_tolerate,
     _clean,
     _is_home,
     _is_oobe,
@@ -52,6 +54,15 @@ _RECOVERY_TOKENS = (
     "swipe",
     "tap",
 )
+
+
+@pytest.fixture(autouse=True)
+def _clear_tolerate_env(monkeypatch):
+    """清理容忍开关环境变量，保证严格模式测试与开发机 .env 隔离（hermetic）。
+
+    需要 env 的用例自行 monkeypatch.setenv 覆盖。
+    """
+    monkeypatch.delenv(ENV_READINESS_TOLERATE, raising=False)
 
 
 class _AdbMock:
@@ -188,8 +199,13 @@ class TestClassification:
         _assert_read_only(mock)
 
     def test_device_not_home(self):
+        """前台非桌面判 DEVICE_NOT_HOME。
+
+        注意 ready：该分类被框架默认容忍（见 TestTolerateBehaviour），此处用
+        tolerate="" 关掉容忍以单测纯分类判定逻辑。
+        """
         mock = _ready_mock(window=_WINDOW_NOT_HOME, activity=_ACTIVITY_SETTINGS)
-        r = DeviceReadinessChecker(adb_runner=mock).check()
+        r = DeviceReadinessChecker(adb_runner=mock, tolerate="").check()
         assert r.classification == DEVICE_NOT_HOME
         assert r.ready is False
         assert r.is_home_foreground is False
@@ -343,3 +359,178 @@ class TestParserProperties:
         """_is_oobe 对任意组合仅返回 bool。"""
         assert _is_oobe(text, None) in (True, False)
         assert _is_oobe(None, text) in (True, False)
+
+
+# ===========================================================================
+# 容忍开关：只告警不拦截（AUTOGLM_READINESS_TOLERATE）
+# ===========================================================================
+class TestParseTolerate:
+    def test_empty_means_strict(self):
+        assert parse_tolerate(None) == frozenset()
+        assert parse_tolerate("") == frozenset()
+        assert parse_tolerate("   ") == frozenset()
+
+    def test_single_value(self):
+        assert parse_tolerate("DEVICE_NOT_HOME") == frozenset({DEVICE_NOT_HOME})
+
+    def test_multiple_mixed_case_and_separators(self):
+        got = parse_tolerate(" device_not_home ; DEVICE_locked, Device_Oobe ")
+        assert got == frozenset({DEVICE_NOT_HOME, DEVICE_LOCKED, DEVICE_OOBE})
+
+    def test_all_wildcard(self):
+        expected = frozenset(
+            {DEVICE_NOT_HOME, DEVICE_LOCKED, DEVICE_OOBE, DEVICE_BLACK_SCREEN}
+        )
+        assert parse_tolerate("ALL") == expected
+        assert parse_tolerate("*") == expected
+        assert parse_tolerate("all") == expected
+
+    def test_device_ready_not_tolerable(self):
+        """DEVICE_READY 无需容忍，不在白名单内，应被忽略。"""
+        assert parse_tolerate(DEVICE_READY) == frozenset()
+
+    def test_off_tokens_mean_strict(self):
+        """NONE/OFF/STRICT/FALSE/0 表示关掉容忍。"""
+        for tok in ("NONE", "none", "OFF", "strict", "FALSE", "0"):
+            assert parse_tolerate(tok) == frozenset(), tok
+
+    def test_off_token_wins_over_other_values(self):
+        """混写时关闭优先，避免残留配置导致意外放行。"""
+        assert parse_tolerate("DEVICE_NOT_HOME,NONE") == frozenset()
+        assert parse_tolerate("ALL, off") == frozenset()
+
+    def test_unknown_ignored_with_warning(self, caplog):
+        """拼错的分类忽略但不静默（打 WARNING），已知项仍生效。"""
+        with caplog.at_level("WARNING"):
+            got = parse_tolerate("DEVICE_NOT_HOM, DEVICE_LOCKED")
+        assert got == frozenset({DEVICE_LOCKED})
+        assert "DEVICE_NOT_HOM" in caplog.text
+
+
+class TestTolerateBehaviour:
+    def test_default_tolerates_not_home(self):
+        """框架默认（无 env、无参数）即容忍 DEVICE_NOT_HOME：只告警不拦截。
+
+        自研 OS 桌面包名无法枚举，且用例首步自带 @adb:home 会自行回桌面，
+        默认放行避免整套用例被误判 SKIPPED。
+        """
+        mock = _ready_mock(window=_WINDOW_NOT_HOME, activity=_ACTIVITY_SETTINGS)
+        r = DeviceReadinessChecker(adb_runner=mock).check()
+        assert r.classification == DEVICE_NOT_HOME
+        assert r.ready is True
+        assert r.tolerated is True
+        _assert_read_only(mock)
+
+    def test_default_still_blocks_other_classifications(self):
+        """默认只容忍 DEVICE_NOT_HOME，锁屏/OOBE/黑屏仍严格拦截。"""
+        for kwargs, expected in (
+            ({"window": _WINDOW_LOCKED}, DEVICE_LOCKED),
+            ({"provisioned": "0"}, DEVICE_OOBE),
+            ({"power": _POWER_OFF}, DEVICE_BLACK_SCREEN),
+        ):
+            mock = _ready_mock(**kwargs)
+            r = DeviceReadinessChecker(adb_runner=mock).check()
+            assert r.classification == expected
+            assert r.ready is False, f"{expected} 不应被默认容忍"
+            assert r.tolerated is False
+
+    def test_env_none_restores_strict(self, monkeypatch):
+        """AUTOGLM_READINESS_TOLERATE=NONE 可关掉默认容忍，恢复严格拦截。"""
+        monkeypatch.setenv(ENV_READINESS_TOLERATE, "NONE")
+        mock = _ready_mock(window=_WINDOW_NOT_HOME, activity=_ACTIVITY_SETTINGS)
+        r = DeviceReadinessChecker(adb_runner=mock).check()
+        assert r.classification == DEVICE_NOT_HOME
+        assert r.ready is False
+        assert r.tolerated is False
+
+    def test_env_empty_string_restores_strict(self, monkeypatch):
+        """显式配空串同样表示严格拦截（区别于"完全没配"走默认容忍）。"""
+        monkeypatch.setenv(ENV_READINESS_TOLERATE, "")
+        mock = _ready_mock(window=_WINDOW_NOT_HOME, activity=_ACTIVITY_SETTINGS)
+        r = DeviceReadinessChecker(adb_runner=mock).check()
+        assert r.ready is False
+        assert r.tolerated is False
+
+    def test_env_overrides_default_with_other_classification(self, monkeypatch):
+        """环境变量显式列举时以其为准（覆盖默认值，不做并集）。"""
+        monkeypatch.setenv(ENV_READINESS_TOLERATE, DEVICE_LOCKED)
+        # 锁屏被容忍
+        locked = DeviceReadinessChecker(adb_runner=_ready_mock(window=_WINDOW_LOCKED)).check()
+        assert locked.classification == DEVICE_LOCKED
+        assert locked.tolerated is True
+        # 而默认的 DEVICE_NOT_HOME 不再被容忍
+        not_home = DeviceReadinessChecker(
+            adb_runner=_ready_mock(window=_WINDOW_NOT_HOME, activity=_ACTIVITY_SETTINGS)
+        ).check()
+        assert not_home.classification == DEVICE_NOT_HOME
+        assert not_home.ready is False
+
+    def test_tolerated_not_home_passes(self):
+        """命中容忍：分类如实保留，仅 ready 翻 True 并标记 tolerated。"""
+        mock = _ready_mock(window=_WINDOW_NOT_HOME, activity=_ACTIVITY_SETTINGS)
+        r = DeviceReadinessChecker(
+            adb_runner=mock, tolerate=DEVICE_NOT_HOME
+        ).check()
+        assert r.classification == DEVICE_NOT_HOME
+        assert r.ready is True
+        assert r.tolerated is True
+        assert r.is_home_foreground is False
+        # 容忍只翻标记，绝不因此发起回桌面等恢复命令
+        _assert_read_only(mock)
+
+    def test_tolerate_warns(self, caplog):
+        """容忍放行必须留下 WARNING 日志，不能静默放过。"""
+        mock = _ready_mock(window=_WINDOW_NOT_HOME, activity=_ACTIVITY_SETTINGS)
+        with caplog.at_level("WARNING"):
+            DeviceReadinessChecker(adb_runner=mock, tolerate=DEVICE_NOT_HOME).check()
+        assert "容忍放行" in caplog.text
+        assert DEVICE_NOT_HOME in caplog.text
+
+    def test_other_classification_still_blocked(self):
+        """只容忍配置的分类，其它分类仍拦截。"""
+        mock = _ready_mock(window=_WINDOW_LOCKED)
+        r = DeviceReadinessChecker(
+            adb_runner=mock, tolerate=DEVICE_NOT_HOME
+        ).check()
+        assert r.classification == DEVICE_LOCKED
+        assert r.ready is False
+        assert r.tolerated is False
+
+    def test_ready_device_not_marked_tolerated(self):
+        """本来就绪的设备不应被标记 tolerated。"""
+        mock = _ready_mock()
+        r = DeviceReadinessChecker(adb_runner=mock, tolerate="ALL").check()
+        assert r.classification == DEVICE_READY
+        assert r.ready is True
+        assert r.tolerated is False
+
+    def test_tolerate_from_env(self, monkeypatch):
+        """tolerate 未显式传入时从环境变量读取。"""
+        monkeypatch.setenv(ENV_READINESS_TOLERATE, DEVICE_NOT_HOME)
+        mock = _ready_mock(window=_WINDOW_NOT_HOME, activity=_ACTIVITY_SETTINGS)
+        r = DeviceReadinessChecker(adb_runner=mock).check()
+        assert r.ready is True
+        assert r.tolerated is True
+
+    def test_tolerate_accepts_set(self):
+        mock = _ready_mock(window=_WINDOW_NOT_HOME, activity=_ACTIVITY_SETTINGS)
+        r = DeviceReadinessChecker(
+            adb_runner=mock, tolerate={DEVICE_NOT_HOME, DEVICE_LOCKED}
+        ).check()
+        assert r.tolerated is True
+
+    def test_explicit_empty_string_overrides_env(self):
+        """显式传空串表示严格拦截，不回落到环境变量。"""
+        mock = _ready_mock(window=_WINDOW_NOT_HOME, activity=_ACTIVITY_SETTINGS)
+        r = DeviceReadinessChecker(adb_runner=mock, tolerate="").check()
+        assert r.ready is False
+        assert r.tolerated is False
+
+    def test_to_dict_contains_tolerated(self):
+        mock = _ready_mock(window=_WINDOW_NOT_HOME, activity=_ACTIVITY_SETTINGS)
+        d = DeviceReadinessChecker(
+            adb_runner=mock, tolerate=DEVICE_NOT_HOME
+        ).check().to_dict()
+        assert d["tolerated"] is True
+        assert d["ready"] is True
+        assert d["classification"] == DEVICE_NOT_HOME

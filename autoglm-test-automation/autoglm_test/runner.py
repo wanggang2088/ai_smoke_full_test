@@ -1590,6 +1590,13 @@ class TestRunner:
                         "设备就绪预检未通过（%s），跳过全部用例",
                         getattr(self._device_readiness_result, "classification", "?"),
                     )
+                elif getattr(self._device_readiness_result, "tolerated", False):
+                    # 未就绪但按 AUTOGLM_READINESS_TOLERATE 容忍放行：只告警不拦截，
+                    # 继续执行用例（用例自带 @adb:home 等归位步骤）。
+                    logger.warning(
+                        "设备就绪预检未通过（%s），已按容忍配置放行，继续执行全部用例",
+                        getattr(self._device_readiness_result, "classification", "?"),
+                    )
             except Exception as exc:  # noqa: BLE001 - 预检异常不应崩溃执行
                 logger.warning("设备就绪预检异常: %s", type(exc).__name__)
 

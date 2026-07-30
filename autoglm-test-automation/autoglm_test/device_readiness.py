@@ -8,6 +8,26 @@
     "执行恢复动作"部分**不实现**；改为：只采集状态并判定，检测到未就绪就按分类快速失败。
   * 15.4 的回桌面判定仅"只读校验前台是否为桌面窗口"（不发回桌面命令），前台非桌面→判未就绪。
 
+容忍开关（默认已开 DEVICE_NOT_HOME；不破坏上述只读约束）
+--------------------------------------------------------
+允许"只告警不拦截"的分类集合，命中时**不跳过用例、只打 WARNING**。
+
+**默认值 = ``DEVICE_NOT_HOME``**（见 ``_DEFAULT_TOLERATE``），即开箱即用、无需配置任何
+环境变量。理由：``_HOME_HINTS`` 只能枚举已知桌面包名，自研 OS 的桌面包名不在其中就会被
+误判"前台非桌面"，而**每条冒烟用例首步都自带 ``@adb:home`` 会自行回桌面**，框架再拦一道
+纯属误杀（真实现象：整个套件被判 DEVICE_NOT_HOME 后全部 SKIPPED）。
+
+``AUTOGLM_READINESS_TOLERATE`` 环境变量可覆盖默认值（逗号分隔）：
+
+  * 未设置 → 用默认值 ``DEVICE_NOT_HOME``
+  * ``NONE`` / ``OFF`` / ``STRICT`` / 空串 → 严格拦截（关掉容忍）
+  * ``ALL`` / ``*`` → 全部可容忍分类
+  * 其它 → 显式列出的分类，如 ``DEVICE_NOT_HOME,DEVICE_LOCKED``
+
+命中容忍时：分类与原因**如实记录**（``classification`` 不变、``tolerated=True``），
+仅 ``ready`` 置 True 让用例继续执行，并打 WARNING 日志，报告仍可追溯。
+本模块依旧不执行任何恢复动作。
+
 在首个 PhoneAgent 调用前，通过 adb 采集并记录：``sys.boot_completed``、屏幕交互状态、
 亮屏状态、Keyguard 状态、``device_provisioned``、``user_setup_complete``、当前前台
 Activity、当前前台 Window，随后判定分类并快速失败（不做恢复）。
@@ -16,12 +36,16 @@ Activity、当前前台 Window，随后判定分类并快速失败（不做恢�
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
+
+# 容忍分类的环境变量名：逗号分隔的分类列表，命中者"只告警不拦截"。
+ENV_READINESS_TOLERATE = "AUTOGLM_READINESS_TOLERATE"
 
 # ---- 就绪判定分类 ----
 DEVICE_READY = "DEVICE_READY"          # 已达 Device_Ready：亮屏可交互、未锁屏、已过 OOBE、前台为桌面
@@ -45,6 +69,53 @@ _HOME_HINTS = (
 # adb 命令默认超时（秒）——单条只读采集命令应很快返回。
 _ADB_CMD_TIMEOUT = 10
 
+# 允许被容忍（只告警不拦截）的分类白名单：DEVICE_READY 本身无需容忍，故不含。
+_TOLERABLE_CLASSIFICATIONS = frozenset(
+    {DEVICE_LOCKED, DEVICE_OOBE, DEVICE_BLACK_SCREEN, DEVICE_NOT_HOME}
+)
+
+# 框架默认容忍集合：开箱即用容忍 DEVICE_NOT_HOME（自研 OS 桌面包名无法枚举，
+# 且用例首步自带 @adb:home 会自行回桌面，框架再拦一道属误杀）。
+# 需要恢复严格拦截时设 AUTOGLM_READINESS_TOLERATE=NONE。
+_DEFAULT_TOLERATE = frozenset({DEVICE_NOT_HOME})
+
+# 显式关闭容忍的取值（环境变量用）：等价于严格拦截。
+_TOLERATE_OFF_TOKENS = frozenset({"NONE", "OFF", "STRICT", "FALSE", "0"})
+
+
+def parse_tolerate(spec: str | None) -> frozenset[str]:
+    """解析容忍分类配置串为分类集合。
+
+    * 逗号/分号/空白分隔均可；大小写不敏感（统一大写）。
+    * 空值 / None → 空集合（严格拦截）。注意：这是"显式给了空"的语义；
+      "完全没配"走 ``_DEFAULT_TOLERATE``，由调用方（``__init__``）区分。
+    * ``NONE`` / ``OFF`` / ``STRICT`` / ``FALSE`` / ``0`` → 空集合（关掉容忍）。
+    * ``ALL`` / ``*`` → 全部可容忍分类。
+    * 无法识别的分类项忽略并打 WARNING（避免拼错静默失效）。
+    """
+    if not spec or not spec.strip():
+        return frozenset()
+    tokens = [t.strip().upper() for t in spec.replace(";", ",").replace(" ", ",").split(",")]
+    tokens = [t for t in tokens if t]
+    # 关闭优先于其它取值：写了 NONE 就是要严格拦截，避免与残留配置混淆后误放行。
+    if any(t in _TOLERATE_OFF_TOKENS for t in tokens):
+        return frozenset()
+    if any(t in ("ALL", "*") for t in tokens):
+        return frozenset(_TOLERABLE_CLASSIFICATIONS)
+    known, unknown = set(), []
+    for tok in tokens:
+        if tok in _TOLERABLE_CLASSIFICATIONS:
+            known.add(tok)
+        else:
+            unknown.append(tok)
+    if unknown:
+        logger.warning(
+            "%s 含无法识别的分类，已忽略: %s（可选值: %s / ALL）",
+            ENV_READINESS_TOLERATE, ", ".join(unknown),
+            ", ".join(sorted(_TOLERABLE_CLASSIFICATIONS)),
+        )
+    return frozenset(known)
+
 
 @dataclass
 class DeviceReadinessResult:
@@ -53,8 +124,9 @@ class DeviceReadinessResult:
     记录每项原始采集值、最终分类和总耗时。因为本模块不做任何恢复动作，
     故不记录"恢复动作 / 恢复后采集值"（它们不存在）。
     """
-    ready: bool                                  # 是否达到 Device_Ready
+    ready: bool                                  # 是否放行执行（含"未就绪但已容忍"）
     classification: str                          # DEVICE_READY / DEVICE_LOCKED / ...
+    tolerated: bool = False                      # 分类未就绪但被容忍放行（只告警不拦截）
     # ---- 原始采集值 ----
     boot_completed: str | None = None            # sys.boot_completed 原始值（"1" 表示已完成）
     screen_on: bool | None = None                # 是否亮屏
@@ -73,6 +145,7 @@ class DeviceReadinessResult:
         return {
             "ready": self.ready,
             "classification": self.classification,
+            "tolerated": self.tolerated,
             "boot_completed": self.boot_completed,
             "screen_on": self.screen_on,
             "interactive": self.interactive,
@@ -105,6 +178,11 @@ class DeviceReadinessChecker:
         可选的截图函数 ``capture_png() -> bytes``（返回 PNG 字节）；与
         ``screenshot_diagnostics`` 搭配用于黑屏诊断。二者缺一则跳过截图诊断，
         仅按亮屏/交互状态判黑屏。
+    tolerate:
+        可选的容忍分类集合/配置串（"只告警不拦截"）。None 时从环境变量
+        ``AUTOGLM_READINESS_TOLERATE`` 读取；环境变量也未设置则用框架默认值
+        ``_DEFAULT_TOLERATE``（= ``{DEVICE_NOT_HOME}``，开箱即用）。
+        传空串 ``""`` 或 ``"NONE"`` 表示显式严格拦截。
     """
 
     def __init__(
@@ -113,11 +191,23 @@ class DeviceReadinessChecker:
         adb_runner: Callable[[list[str]], str] | None = None,
         screenshot_diagnostics: Any | None = None,
         capture_png: Callable[[], bytes] | None = None,
+        tolerate: str | set[str] | frozenset[str] | None = None,
     ) -> None:
         self.device_id = device_id
         self._adb_runner = adb_runner or self._default_adb_runner
         self._diag = screenshot_diagnostics
         self._capture_png = capture_png
+        if tolerate is None:
+            env_spec = os.environ.get(ENV_READINESS_TOLERATE)
+            # 区分"没配"(用框架默认) 与"配了空/NONE"(显式严格拦截)。
+            self._tolerate = (
+                frozenset(_DEFAULT_TOLERATE) if env_spec is None
+                else parse_tolerate(env_spec)
+            )
+        elif isinstance(tolerate, str):
+            self._tolerate = parse_tolerate(tolerate)
+        else:
+            self._tolerate = parse_tolerate(",".join(tolerate))
 
     # ------------------------------------------------------------------
     # 采集 + 判定
@@ -195,6 +285,11 @@ class DeviceReadinessChecker:
             result.classification = DEVICE_READY
             result.ready = True
 
+        # ---- 容忍放行：分类如实保留，仅 ready 置 True（只告警不拦截）----
+        if not result.ready and result.classification in self._tolerate:
+            result.ready = True
+            result.tolerated = True
+
         result.duration = time.time() - start
         logger.info(
             "设备就绪只读预检: %s (screen_on=%s interactive=%s keyguard=%s "
@@ -202,6 +297,12 @@ class DeviceReadinessChecker:
             result.classification, screen_on, interactive, keyguard_locked,
             result.device_provisioned, result.user_setup_complete, is_home, result.duration,
         )
+        if result.tolerated:
+            logger.warning(
+                "设备就绪预检未通过（%s），但已按 %s 配置容忍放行：只告警不拦截，"
+                "继续执行用例（用例自带回桌面等归位步骤）",
+                result.classification, ENV_READINESS_TOLERATE,
+            )
         return result
 
     # ------------------------------------------------------------------

@@ -897,34 +897,46 @@ class TestRunner:
           - 文件传输: @adb:push <local_path> <remote_path> / @adb:pull <remote_path> <local_path>
           - 自定义 shell: @adb:shell <command>
 
+        **大小写处理**：`raw_key` 仅用于匹配指令关键字（大小写不敏感，方便书写），
+        `raw` 保留原始大小写供带参数的指令使用。二者必须分开：
+          - 只用原始 `raw` 匹配关键字 → `@adb:HOME` 这类大写写法识别不了；
+          - 把 `raw` 整体 `.lower()` 再切参数 → 参数一起被转小写，导致
+                @adb:shell pm clear com.transsion.XOSLauncher
+                  → 实际执行 pm clear com.transsion.xoslauncher（包名不存在，静默失败）
+                @adb:push D:\\Cases\\Test.apk /sdcard/Test.apk
+                  → 路径大小写被破坏，设备侧直接找不到文件
+        Android 包名、类名、文件路径都是大小写敏感的，这类破坏只在运行期暴露、
+        且报错信息看不出真因，排查成本极高。
+
         返回 agent_steps（恒为 0，表示没有走大模型）。未识别的指令会抛出
         ValueError 由上层当普通错误捕获。
         """
         raw = action[len(ADB_SHORTCUT_PREFIX):].strip()
         if not raw:
             raise ValueError(f"无效的 @adb 指令: {action!r}")
+        raw_key = raw.lower()      # 只用于无参数指令的关键字匹配
 
         adb_timeout = max(5, timeout)
 
         # 1) keyevent 类：@adb:home / @adb:back
-        if raw in _ADB_KEYEVENT_MAP:
+        if raw_key in _ADB_KEYEVENT_MAP:
             self._adb_run(
-                ["shell", "input", "keyevent", _ADB_KEYEVENT_MAP[raw]],
+                ["shell", "input", "keyevent", _ADB_KEYEVENT_MAP[raw_key]],
                 adb_timeout, action,
             )
             time.sleep(0.5)
             return 0
 
         # 2) shell 序列类：屏幕旋转等物理操作
-        if raw in _ADB_SHELL_SEQUENCES:
-            for shell_args in _ADB_SHELL_SEQUENCES[raw]:
+        if raw_key in _ADB_SHELL_SEQUENCES:
+            for shell_args in _ADB_SHELL_SEQUENCES[raw_key]:
                 self._adb_run(["shell", *shell_args], adb_timeout, action)
             # 旋转后等动画+重布局稳定,再交给后续断言截图
             time.sleep(1.5)
             return 0
 
         # 3) 整机重启类：@adb:reboot
-        if raw in _ADB_REBOOT_KEYS:
+        if raw_key in _ADB_REBOOT_KEYS:
             reboot_timeout = max(180, timeout)
             self._adb_run(["reboot"], adb_timeout, action)
             # 等设备重新上线,再等开机完成
@@ -934,12 +946,25 @@ class TestRunner:
             return 0
 
         # 4) 桌面编辑模式类：@adb:edit_mode（长按桌面空白处进入编辑模式）
-        if raw in _ADB_EDIT_MODE_KEYS:
+        if raw_key in _ADB_EDIT_MODE_KEYS:
             self._enter_edit_mode(adb_timeout, action)
             return 0
 
+        # 带参数的指令漏写参数：给出「缺参数」而不是「未支持的指令」。
+        # raw 已 strip 过，"shell"/"push"/"pull" 后不可能残留空格，下面
+        # startswith("shell ") 这类判断对裸关键字一律为假 —— 不单独拦的话会掉到
+        # 函数末尾报「未支持的 @adb 指令」，而用户写的明明是支持的指令、只是忘了
+        # 参数，照着那个报错去排查会完全跑偏。
+        if raw_key in ("shell", "push", "pull"):
+            raise ValueError(
+                f"@adb:{raw_key} 缺少参数: {action!r}（"
+                f"用法 @adb:shell <command> / @adb:push <local> <remote> / "
+                f"@adb:pull <remote> <local>）"
+            )
+
         # 5) 文件传输类：@adb:push / @adb:pull
-        if raw.startswith("push "):
+        # 判断用 raw_key（大小写不敏感），取参数用 raw（保留原始大小写）
+        if raw_key.startswith("push "):
             parts = raw[5:].strip().split(None, 1)
             if len(parts) != 2:
                 raise ValueError(f"@adb:push 格式错误，应为 '@adb:push <local> <remote>': {action!r}")
@@ -947,7 +972,7 @@ class TestRunner:
             self._adb_run(["push", local_path, remote_path], adb_timeout, action)
             return 0
 
-        if raw.startswith("pull "):
+        if raw_key.startswith("pull "):
             parts = raw[5:].strip().split(None, 1)
             if len(parts) != 2:
                 raise ValueError(f"@adb:pull 格式错误，应为 '@adb:pull <remote> <local>': {action!r}")
@@ -956,7 +981,7 @@ class TestRunner:
             return 0
 
         # 6) 自定义 shell 命令类：@adb:shell <command>
-        if raw.startswith("shell "):
+        if raw_key.startswith("shell "):
             shell_cmd = raw[6:].strip()
             if not shell_cmd:
                 raise ValueError(f"@adb:shell 命令不能为空: {action!r}")

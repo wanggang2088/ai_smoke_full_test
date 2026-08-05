@@ -1,0 +1,138 @@
+# 自动生成于 2026-06-12 10:56:15
+# 工具: record_case.py（方式三：真机行为录制）
+
+suite:
+  name: 图标风格设置
+cases:
+- id: SF-202606-515464-01
+  name: 图标风格设置
+  module: app-launcher
+  responsibility_field: 桌面
+  dept_l3: 桌面开发部
+  dept_l2: 系统应用开发部
+  level: L1
+  tags:
+  - smoke
+  - app-launcher
+  - auto-generated
+  smoke_eligible: true
+  smoke_approved: false
+  device: any
+  priority: P0
+  status: pending_review
+  steps:
+  - &id001
+    action: "@adb:edit_mode"
+    assertion: 弹出包含壁纸、小部件、图标样式等选项的桌面自定义菜单
+    timeout: 15
+  - &id002
+    action: 点击 Icon Style 进入图标样式设置页
+    assertion: 页面切换到图标样式设置界面，展示不同图标风格选项
+    timeout: 90
+  - &id003
+    action: 选择 Vision Art 作为图标风格
+    assertion: Vision Art 风格生效，返回桌面，桌面图标更新为新风格
+    timeout: 90
+  - &id004
+    action: 选择 Vision Art 作为图标风格
+    assertion: Vision Art 风格被选中，上方应用图标预览更新为 Vision Art 风格样式
+    timeout: 90
+  - &id005
+    action: 选择四色组合颜色作为图标主题色
+    assertion: 颜色选择器中四色组合颜色被选中，图标预览更新为该颜色主题
+    timeout: 90
+  - &id006
+    action: 点击 Follow System Colors 开关以启用图标随系统颜色动态变化
+    assertion: Follow System Colors 开关变为开启状态，图标颜色将根据系统颜色动态调整
+    timeout: 90
+  - &id007
+    action: 点击 Glow Effect 右侧的蓝色开关以关闭该效果
+    assertion: Glow Effect 开关状态变为关闭，图标预览不再显示发光效果
+    timeout: 90
+  - &id008
+    action: 在 Icon Style 设置界面向上滑动
+    assertion: 滚动出 Shape 和 Icon Size 等设置选项
+    timeout: 90
+  - &id009
+    action: 选择圆形作为图标形状
+    assertion: 形状选择区当前形状切换为圆形，预览图标轮廓变为圆形
+    timeout: 90
+  - &id010
+    action: 在图标样式设置页面向右滑动图标大小滑块
+    assertion: 图标大小从normal变为big，滑块位置右移且右侧显示big
+    timeout: 90
+  - &id011
+    action: 点击 Apply 应用图标风格设置
+    assertion: 应用设置后返回桌面，桌面图标样式根据之前的设置更新
+    timeout: 90
+  teardown:
+  - action: "@adb:home"
+    timeout: 15
+  default_branch: HIOS
+  platform_branches:
+  - label: HIOS
+    match:
+      brand_os: HIOS
+      chip: MTK
+    steps:
+    - *id001
+    - *id002
+    - *id003
+    - *id004
+    - *id005
+    - *id006
+    - *id007
+    - *id008
+    - *id009
+    - *id010
+    - *id011
+    recorded_on:
+      brand: TECNO
+      brand_os: HIOS
+      chip: MTK
+      resolution: 1080x2364
+      serial: 16464255C2000020
+  - label: XOS
+    match:
+      brand_os: XOS
+      chip: 高通
+    steps:
+    - action: 长按屏幕空白处呼出桌面编辑菜单
+      assertion: 弹出包含壁纸、小部件、图标样式、设置选项的桌面编辑菜单
+      timeout: 90
+    - action: 点击 Icon Style 进入图标样式设置
+      assertion: 页面切换到图标样式设置界面，展示不同图标风格选项
+      timeout: 90
+    - action: 选择蓝黄双色作为图标主题色
+      assertion: 颜色选择器中蓝黄双色被高亮选中，图标预览更新为该颜色主题
+      timeout: 90
+    - action: 开启 Follow System Colors 功能，使图标颜色随系统颜色动态变化
+      assertion: Follow System Colors 开关处于开启状态，图标颜色将根据系统颜色动态调整
+      timeout: 90
+    - action: 在图标样式设置界面向上滑动
+      assertion: 界面滚动显示出更多设置选项（如Shape）
+      timeout: 90
+    - action: 点击 Glow Effect 开关以关闭该效果
+      assertion: Glow Effect 开关状态变为关闭，图标预览不再显示发光效果
+      timeout: 90
+    - action: 在 Icon Style 设置界面中向上滑动
+      assertion: 显示出 Shape 和 Icon Size 等更多设置选项
+      timeout: 90
+    - action: 选择圆形作为图标形状
+      assertion: 形状选择区当前形状切换为圆形，预览图标轮廓变为圆形
+      timeout: 90
+    - action: 在 Icon Style 设置界面向上滑动以查看更多选项
+      assertion: 显示出 Icon Size 的调节滑块
+      timeout: 90
+    - action: 点击 Icon Size 滑块将图标大小调整为 big
+      assertion: Icon Size 显示为 big，滑块位置向右移动，图标预览大小变大
+      timeout: 90
+    - action: 点击 Apply 按钮应用当前的图标风格设置
+      assertion: 页面显示 "Loading Home screen..."，随后返回桌面并应用所选图标风格
+      timeout: 90
+    recorded_on:
+      brand: Infinix
+      brand_os: XOS
+      chip: 高通
+      resolution: 1208x2644
+      serial: 16306705AR100136

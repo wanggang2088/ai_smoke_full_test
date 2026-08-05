@@ -1,0 +1,14 @@
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+test_results/
+# device-record-vision-ai-cases run-dir 中间产物（保留本地，不入仓）
+**/screenshots/
+**/screenshots_marked/
+**/ai_calls.json
+**/operation_sequences.json
+**/fingerprints.json
+# 仓库只入最终 cases.yaml
+!**/smoke_cases/**/cases.yaml
+!**/smoke/cases.yaml

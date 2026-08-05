@@ -1,0 +1,339 @@
+"""断言写法 lint：在**生成期**拦住过度具体的断言，避免线上假失败。
+
+真实案例（线上实测）：
+
+    assertion: 成功进入系统设置主界面，显示网络、显示、电池等设置项列表
+    → 判否 conf=0.9："当前界面是系统设置主界面，但显示的设置项列表中无'显示'和'电池'相关选项"
+
+功能其实是好的（已进入设置主界面），只因断言要求「网络、显示、电池」三项同时可见、
+而首屏滚动不到"电池"就被判失败。这类**假失败**污染稳定率、消耗研发排查时间，
+而且发生在生成期就能避免 —— 所以把规则做成可执行检查，而不是写在文档里靠自觉。
+
+设计取舍：
+  - 只 **警告** 不阻断生成。断言写法是"更好/更差"而非"对/错"，硬拦会让研发绕过工具
+    手写 YAML，反而失控。需要严格时用调用方的 --strict-assertions 转退出码。
+  - 规则全部基于**可观测的表层特征**（并列项个数、字数、关键词），不做语义理解 ——
+    lint 必须快、稳、可解释，误报要能一眼看出为什么。
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+# ---- 规则阈值（可按需调，改动请同步 用例生成-详细设计.md）----
+# 并列项个数上限：超过即认为一条断言塞了多个校验点
+MAX_PARALLEL_ITEMS = 2
+# 单条断言字数上限：越长条件越多，越容易因其中一项不满足而整条判否
+MAX_ASSERTION_CHARS = 40
+# "等"字前的枚举个数上限（「A、B等」已经是开放列举，容易要求滚动才可见的元素）
+MAX_ITEMS_BEFORE_DENGLI = 1
+
+# 规则码
+RULE_TOO_MANY_PARALLEL = "too_many_parallel_items"
+RULE_OPEN_ENUMERATION = "open_enumeration"
+RULE_NEEDS_SCROLL = "needs_scroll"
+RULE_TOO_LONG = "too_long"
+
+SEVERITY_WARN = "warn"
+
+# 并列分隔符：中文顿号/逗号 + 英文逗号（不含分号——分号常用于分隔完整子句而非并列项）
+_SEPARATORS = "、，,"
+_SEP_RE = re.compile(f"[{_SEPARATORS}]")
+
+# 暗示"需要滚动/完整列表"的措辞：这类断言依赖首屏之外的内容，最易假失败
+_SCROLL_HINT_WORDS = (
+    "列表包含", "列表中包含", "列表显示", "均可见", "全部显示", "都显示",
+    "完整显示", "依次显示", "各项", "所有选项", "所有设置项",
+)
+
+# 开放列举标记
+_OPEN_ENUM_MARKERS = ("等设置项", "等选项", "等功能", "等入口", "等按钮", "等信息", "等内容", "等")
+
+
+@dataclass
+class LintIssue:
+    """一条 lint 发现。"""
+
+    rule: str
+    message: str
+    suggestion: str
+    severity: str = SEVERITY_WARN
+    case_id: str = ""
+    step_index: int = -1        # 0-based；-1 表示非 steps（如 setup/teardown）
+    field: str = "assertion"
+    text: str = ""
+
+    def describe(self) -> str:
+        loc = self.case_id or "(未知用例)"
+        if self.step_index >= 0:
+            loc = f"{loc} step[{self.step_index + 1}]"
+        return f"[{self.rule}] {loc}: {self.message}\n    建议: {self.suggestion}\n    原文: {self.text}"
+
+
+@dataclass
+class LintReport:
+    """一批断言的 lint 汇总。"""
+
+    issues: list[LintIssue] = field(default_factory=list)
+    checked: int = 0            # 实际检查过的断言条数
+
+    @property
+    def ok(self) -> bool:
+        return not self.issues
+
+    @property
+    def affected_cases(self) -> list[str]:
+        return sorted({i.case_id for i in self.issues if i.case_id})
+
+    def counts_by_rule(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for issue in self.issues:
+            counts[issue.rule] = counts.get(issue.rule, 0) + 1
+        return counts
+
+    def summary(self) -> str:
+        if self.ok:
+            return f"断言 lint 通过：检查 {self.checked} 条断言，无过度具体写法"
+        parts = "、".join(
+            f"{rule}×{n}" for rule, n in sorted(
+                self.counts_by_rule().items(), key=lambda kv: (-kv[1], kv[0])
+            )
+        )
+        return (
+            f"断言 lint 发现 {len(self.issues)} 处可优化（检查 {self.checked} 条，"
+            f"涉及 {len(self.affected_cases)} 条用例）：{parts}"
+        )
+
+
+def _split_parallel_items(text: str) -> list[str]:
+    """按并列分隔符切分，返回非空片段。"""
+    return [seg.strip() for seg in _SEP_RE.split(text) if seg.strip()]
+
+
+def _strip_quoted(text: str) -> str:
+    """去掉引号内的内容再数并列项。
+
+    避免把 `显示"网络、蓝牙"入口` 这种**引号内的界面原文**当成多个校验点 ——
+    引号通常是在引用界面上的一个具体文案，属于单个锚点。
+    """
+    return re.sub(r"[\"'“”‘’『』「」]([^\"'“”‘’『』「」]*)[\"'“”‘’『』「」]", "X", text)
+
+
+def lint_assertion(
+    text: str,
+    *,
+    case_id: str = "",
+    step_index: int = -1,
+    field_name: str = "assertion",
+) -> list[LintIssue]:
+    """检查单条断言，返回发现列表（无问题返回空列表）。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+
+    issues: list[LintIssue] = []
+    stripped = _strip_quoted(raw)
+
+    def _add(rule: str, message: str, suggestion: str) -> None:
+        issues.append(
+            LintIssue(
+                rule=rule, message=message, suggestion=suggestion,
+                case_id=case_id, step_index=step_index,
+                field=field_name, text=raw,
+            )
+        )
+
+    # 规则 1：并列项过多 —— 一条断言塞多个校验点，任一项不满足整条判否
+    items = _split_parallel_items(stripped)
+    if len(items) > MAX_PARALLEL_ITEMS:
+        _add(
+            RULE_TOO_MANY_PARALLEL,
+            f"并列了 {len(items)} 个校验点（上限 {MAX_PARALLEL_ITEMS}），"
+            "其中任一项不满足就会整条判否",
+            "只保留**一个**最稳定的锚点（页面标题 / 唯一关键控件），"
+            "其余校验点拆成独立步骤或删掉",
+        )
+
+    # 规则 2：开放列举（「A、B等」）—— "等"后面的内容不可枚举，模型无从判定
+    for marker in _OPEN_ENUM_MARKERS:
+        idx = stripped.find(marker)
+        if idx < 0:
+            continue
+        before = stripped[:idx]
+        enum_count = len(_split_parallel_items(before))
+        if enum_count > MAX_ITEMS_BEFORE_DENGLI:
+            _add(
+                RULE_OPEN_ENUMERATION,
+                f"用「…{marker}」做开放列举且前面已枚举 {enum_count} 项："
+                "「等」的范围模型无从判定，且枚举项常需滚动才可见",
+                "去掉「等」与多余枚举，改成断言单个必然可见的元素",
+            )
+        break
+
+    # 规则 3：暗示需要滚动/完整列表 —— 依赖首屏之外的内容，最易假失败
+    for word in _SCROLL_HINT_WORDS:
+        if word in stripped:
+            _add(
+                RULE_NEEDS_SCROLL,
+                f"含「{word}」，要求校验完整列表或多项同时可见；"
+                "首屏滚动不到的元素会被判否（功能正常也失败）",
+                "改成断言首屏必然可见的单个元素，或用 @adb 读当前 Activity 做确定性校验",
+            )
+            break
+
+    # 规则 4：过长 —— 长断言 = 多条件，且模型 explanation 也会更长、更易被截断
+    if len(raw) > MAX_ASSERTION_CHARS:
+        _add(
+            RULE_TOO_LONG,
+            f"长度 {len(raw)} 字超过 {MAX_ASSERTION_CHARS} 字：条件越多越容易假失败",
+            f"精简到 {MAX_ASSERTION_CHARS} 字内，只描述一个可稳定观测的结果",
+        )
+
+    return issues
+
+
+def lint_case(case: dict) -> list[LintIssue]:
+    """检查单条用例（dict 形态，来自 YAML）的所有断言。"""
+    issues: list[LintIssue] = []
+    case_id = str((case or {}).get("id") or "")
+
+    for idx, step in enumerate((case or {}).get("steps") or []):
+        if not isinstance(step, dict):
+            continue
+        issues.extend(
+            lint_assertion(
+                step.get("assertion", ""),
+                case_id=case_id, step_index=idx, field_name="steps[].assertion",
+            )
+        )
+
+    # setup/teardown 的断言可选，同样检查但不带 step 序号
+    for field_name in ("setup", "teardown"):
+        for step in (case or {}).get(field_name) or []:
+            if not isinstance(step, dict):
+                continue
+            issues.extend(
+                lint_assertion(
+                    step.get("assertion", ""),
+                    case_id=case_id, field_name=f"{field_name}[].assertion",
+                )
+            )
+    return issues
+
+
+def _count_assertions(cases: list) -> int:
+    n = 0
+    for case in cases or []:
+        if not isinstance(case, dict):
+            continue
+        for key in ("steps", "setup", "teardown"):
+            for step in case.get(key) or []:
+                if isinstance(step, dict) and str(step.get("assertion") or "").strip():
+                    n += 1
+    return n
+
+
+def lint_cases(cases: list) -> LintReport:
+    """检查一批用例（dict 列表）。"""
+    report = LintReport(checked=_count_assertions(cases))
+    for case in cases or []:
+        if isinstance(case, dict):
+            report.issues.extend(lint_case(case))
+    return report
+
+
+def lint_suite_dict(data: dict) -> LintReport:
+    """检查整份 cases.yaml 的解析结果（支持 {cases: [...]} 与裸列表）。"""
+    if isinstance(data, list):
+        return lint_cases(data)
+    if isinstance(data, dict):
+        return lint_cases(data.get("cases") or [])
+    return LintReport()
+
+
+def lint_yaml_file(path) -> LintReport:
+    """读 YAML 文件并检查；文件读不出/结构不对时返回空报告（不抛异常）。
+
+    lint 是辅助能力，绝不能因为它自己出错而中断用例生成或校验主流程。
+    """
+    import yaml
+
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except Exception:  # noqa: BLE001 - 读取/解析失败交由主流程的 loader 报错
+        return LintReport()
+    return lint_suite_dict(data)
+
+
+def format_report(report: LintReport, *, limit: int = 20) -> str:
+    """把报告渲染成可读文本（供 CLI 打印）。"""
+    lines = [report.summary()]
+    if report.ok:
+        return lines[0]
+    for issue in report.issues[:limit]:
+        lines.append(issue.describe())
+    if len(report.issues) > limit:
+        lines.append(f"... 另有 {len(report.issues) - limit} 处未列出")
+    lines.append(
+        "说明：以上均为**建议**，不阻断生成。断言越具体越容易在功能正常时被判否"
+        "（线上实测的假失败即由「网络、显示、电池等设置项列表」导致）。"
+    )
+    return "\n".join(lines)
+
+
+def main(argv: list | None = None) -> int:
+    """存量用例体检 CLI：`python -m autoglm_test.assertion_lint <path...>`
+
+    path 可为 cases.yaml 文件或目录（目录递归找 cases*.y*ml）。
+    退出码：0=无发现；1=有发现（便于接 CI）。
+    """
+    import argparse
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(
+        prog="autoglm_test.assertion_lint",
+        description="断言写法体检：拦过度具体的断言，避免功能正常却被判否的假失败",
+    )
+    parser.add_argument("paths", nargs="+", help="cases.yaml 文件或目录")
+    parser.add_argument("--limit", type=int, default=20, help="最多列出多少处（默认 20）")
+    parser.add_argument(
+        "--quiet", action="store_true", help="只打印汇总行，不列明细"
+    )
+    args = parser.parse_args(argv)
+
+    targets: list[Path] = []
+    for raw in args.paths:
+        p = Path(raw)
+        if p.is_dir():
+            targets.extend(sorted(p.rglob("cases*.y*ml")))
+        elif p.is_file():
+            targets.append(p)
+        else:
+            print(f"跳过不存在的路径: {p}")
+
+    if not targets:
+        print("未找到任何 cases.yaml")
+        return 0
+
+    total_issues = 0
+    total_checked = 0
+    for path in targets:
+        report = lint_yaml_file(path)
+        total_issues += len(report.issues)
+        total_checked += report.checked
+        if report.ok:
+            print(f"\n== {path} ==\n{report.summary()}")
+            continue
+        print(f"\n== {path} ==")
+        print(report.summary() if args.quiet else format_report(report, limit=args.limit))
+
+    print(
+        f"\n==== 汇总 ====\n文件 {len(targets)} 份，断言 {total_checked} 条，"
+        f"发现 {total_issues} 处可优化"
+    )
+    return 1 if total_issues else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

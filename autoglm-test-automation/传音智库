@@ -1,0 +1,620 @@
+传音智库（TranAI）大模型开放接口
+快速请求示例
+只需要申请一个apikey即可调用大模型。
+调用过程遇到问题可咨询@陈岩山 
+Curl快速调用示例
+urlencode() {
+  echo -n "$1" | perl -MURI::Escape -ne 'print uri_escape($_)'
+}
+
+curl https://hk-intra-paas.transsion.com/tranai-proxy/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $API_KEY" \
+  -H "x-user-no: 186xxxxx" \
+  -H "x-user-name: $(urlencode '陈xx')" \
+  -H "x-user-dept-name: $(urlencode 'AI创新部')" \
+  -d '{
+    "model": "gpt-4o-mini",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are a helpful assistant."
+      },
+      {
+        "role": "user",
+        "content": "Hello!"
+      }
+    ]
+  }'
+Python SDK快速调用示例
+from openai import OpenAI
+from urllib.parse import quote
+client = OpenAI(
+    api_key=$API_KEY,
+    base_url="https://hk-intra-paas.transsion.com/tranai-proxy/v1",      
+    default_headers={
+        "x-user-no": "186xxxxx",
+        "x-user-name": quote("陈xx"),
+        "x-user-dept-name": quote("AI创新部"),
+    },
+)
+
+completion = client.chat.completions.create(
+  model="gpt-4o",
+  messages=[
+    {"role": "system", "content": "You are a helpful assistant."},
+    {"role": "user", "content": "Hello!"}
+  ]
+)
+
+print(completion.choices[0].message.content)
+# \n\nHello there, how may I assist you today?
+Nodejs SDK快速调用示例
+import { OpenAI } from "openai";
+
+const client = new OpenAI({
+    baseURL: 'https://hk-intra-paas.transsion.com/tranai-proxy/v1',
+    apiKey: $API_KEY,      
+    defaultHeaders: {
+      'x-user-no': '186xxxxx',
+      'x-user-name': encodeURIComponent('陈xx'),
+      'x-user-dept-name': encodeURIComponent('AI创新部'),
+    },
+});
+
+const response = await client.chat.completions.create({
+    model: "gpt-4o",
+    messages: [
+        {
+            role: "user",
+            content: "hello",
+        },
+    ],
+});
+console.log(response.choices[0].message.content)
+// Hello there, how may I assist you today?
+接入准备
+ 申请 AI 数字员工（API Key）
+👉 点击此处申请 AI 数字员工（审批通过后下发 API Key）
+本流程以「AI 数字员工」为业务申请对象，审批通过后由系统统一下发 API Key 作为技术调用凭证。
+API Key 对应具体的数字员工实例，仅在审批完成后生成，不支持直接申请 API Key。
+审批流程提醒
+由于AI使用涉及AI流量费用，提交后需经直属领导（或一级部门长）审批，审批通过后会通过“Tina助手“发送APIKEY给您，然后数字员工方可正式启用。
+流程审批规则：
+暂时无法在传神文档外展示此内容
+名称
+给数字员工取一个简短的名称
+技能等级
+根据场景选择一个最合适的等级，推荐按单点执行场景去创建数字员工
+描述
+简要介绍一下数字员工
+业务接口人
+这个数字员工在业务上的负责人，后续有权限查看/分析该数字员工相关的数据与报表
+费用挂靠
+承担本次申请费用的部门。审批通过后，后续产生的费用将计入该部门的预算
+预估费用
+对该 AI 数字员工在一定周期内的费用预估， 点此查看各模型单价 。请根据业务量填写预算，实际费用将按模型调用的 Token 量据实结算
+预估节约成本
+使用 AI 数字员工后，预计能节省的人力 / 时间 / 外包等成本
+说明使用场景
+更详细地说明 AI 数字员工具体用于哪些业务场景
+价值评估
+对该 AI 数字员工带来的业务价值进行综合说明，通常包括：效率提升、质量改进、风险降低、创新价值等
+[图片]
+APIKey是计算AI流量凭证，由于费用会挂靠各部门，为了费用统计正常请注意以下内容：
+1、禁止与项目组外共享凭证；
+2、禁止暴露在客户端代码中；
+3、同项目不同场景要求申请多个APIKEY进行数字员工场景区分，方便衡量具体业务AI投入产出比；
+4、AI服务只支持在内网服务端进行请求；
+ChatCompletion接口
+POST
+https://hk-intra-paas.transsion.com/tranai-proxy/v1/chat/completions
+为指定的聊天对话生成模型回复。
+请求头
+参数
+类型
+是否必填
+描述
+Authorization
+string
+是
+申请的apikey（格式：Bearer $apikey）
+x-user-no
+string
+否
+使用人工号（主要用于费用挂靠）
+x-user-name
+string
+否
+使用人姓名（主要用于费用挂靠）如果是中文需要urlencode一下
+x-user-dept-name
+string
+否
+使用人所在部门（主要用于费用挂靠）如果是中文需要urlencode一下
+注：如果是程序自动执行非员工直接使用，请根据所属业务补齐业务接口人和部门信息；
+      如果此处信息为空平台自动获取APIKey申请费用接口人和费用挂靠部门；
+      如果上述信息都为空平台则获取APIKey申请人为接口人和所属部门为费用部门；
+      
+请求体
+名称
+类型
+必填
+长度
+默认值
+描述
+model
+string
+是
+
+
+请参考下面支持的模型列表TranAI proxy开放接口
+messages
+array[Message]
+是
+-
+null
+消息上下文，支持不同类型的消息，包括：
+SystemMessage
+UserMessage
+AssistantMessage
+ToolMessage
+stream
+boolean
+否
+
+false
+是否启用流式输出
+temperature
+number
+否
+0.0-2.0
+null
+使用什么取样温度，0到2之间。较高的值(如0.8)将使输出更加随机，而较低的值(如0.2)将使输出更加集中和确定。
+max_tokens
+int
+
+否
+-
+null
+聊天补全中能够生成的最大 token 数量。这个数值可以用来控制通过 API 生成文本所产生的费用。
+openai模型不建议使用这个值，建议使用max_completion_tokens
+max_completion_tokens
+int
+否
+
+null
+补全操作能够生成的 token 总数的最大值，其中包括用户可见的输出 token 以及用于推理过程的 token。
+tools
+
+array[Tool]
+
+否
+-
+
+null
+Tool对象
+这是模型可以调用的工具列表。目前只支持函数作为工具。你可以使用它来提供一个函数列表，模型可以根据这些函数生成 JSON 格式的输入。最多支持 128 个函数。
+该功能支持的模型可以查看下面模型列表
+tool_choice
+string or object
+
+否
+-
+null
+此参数用于控制模型是否调用工具，以及调用哪个工具。
+none 表示模型不调用任何工具，直接生成消息；
+auto 表示模型可以自行决定是生成消息还是调用一个或多个工具；
+required 表示模型必须调用一个或多个工具。
+如果通过 {"type": "function", "function": {"name": "my_function"}} 指定了某个特定的工具，模型将被强制调用该工具。
+response_format
+
+object
+
+否
+-
+null
+该对象用于指定模型输出的格式。
+将其设置为 { "type": "json_schema", "json_schema": {...} } 可以启用结构化输出，确保模型按照您提供的 JSON 模式生成内容。 更多信息请参考结构化输出指南。
+将其设置为 { "type": "json_object" } 可以启用 JSON 模式，确保模型生成的消息是合法的 JSON 格式。
+重要提示：
+当使用 JSON 模式时，您必须通过系统消息或用户消息明确指示模型生成 JSON 格式的内容。 否则，模型可能会持续生成空白字符，直到达到 token 数量上限，导致请求长时间运行，看起来像是“卡住”了一样。 另外需要注意的是，如果 finish_reason="length"，则消息内容可能被部分截断，这表示生成的内容超过了 max_tokens 限制，或者对话超过了最大上下文长度。
+请求体示例
+普通调用请求格式参考：
+{
+    "model": "gpt-4o",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are a helpful assistant."
+      },
+      {
+        "role": "user",
+        "content": "Hello!"
+      }
+    ]
+}
+图片解析请求格式参考
+{
+    "model": "gpt-4o",
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "What'\''s in this image?"
+          },
+          {
+            "type": "image_url",
+            "image_url": {
+              "url": "https://upload.wikimedia.org/wikipedia/commons/thumb/d/dd/Gfp-wisconsin-madison-the-nature-boardwalk.jpg/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg"
+            }
+          }
+        ]
+      }
+    ],
+    "max_tokens": 300
+}
+流式响应请求格式参考
+{
+    "model": "gpt-4o",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are a helpful assistant."
+      },
+      {
+        "role": "user",
+        "content": "Hello!"
+      }
+    ],
+    "stream": true
+}
+工具调用请求格式参考
+{
+  "model": "gpt-4o",
+  "messages": [
+    {
+      "role": "user",
+      "content": "What'\''s the weather like in Boston today?"
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_current_weather",
+        "description": "Get the current weather in a given location",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "location": {
+              "type": "string",
+              "description": "The city and state, e.g. San Francisco, CA"
+            },
+            "unit": {
+              "type": "string",
+              "enum": ["celsius", "fahrenheit"]
+            }
+          },
+          "required": ["location"]
+        }
+      }
+    }
+  ],
+  "tool_choice": "auto"
+}
+响应体
+普通调用响应格式参考：
+{
+  "id": "chatcmpl-123456",
+  "object": "chat.completion",
+  "created": 1728933352,
+  "model": "gpt-4o-2024-08-06",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Hi there! How can I assist you today?",
+        "refusal": null
+      },
+      "logprobs": null,
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 19,
+    "completion_tokens": 10,
+    "total_tokens": 29,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 0,
+      "accepted_prediction_tokens": 0,
+      "rejected_prediction_tokens": 0
+    }
+  },
+  "system_fingerprint": "fp_6b68a8204b"
+}
+
+stream模型响应参考
+{"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"gpt-4o-mini", "system_fingerprint": "fp_44709d6fcb", "choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}
+
+{"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"gpt-4o-mini", "system_fingerprint": "fp_44709d6fcb", "choices":[{"index":0,"delta":{"content":"Hello"},"logprobs":null,"finish_reason":null}]}
+
+....
+
+{"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"gpt-4o-mini", "system_fingerprint": "fp_44709d6fcb", "choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}]}
+
+工具调用响应参考
+{
+  "id": "chatcmpl-abc123",
+  "object": "chat.completion",
+  "created": 1699896916,
+  "model": "gpt-4o-mini",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "call_abc123",
+            "type": "function",
+            "function": {
+              "name": "get_current_weather",
+              "arguments": "{\n\"location\": \"Boston, MA\"\n}"
+            }
+          }
+        ]
+      },
+      "logprobs": null,
+      "finish_reason": "tool_calls"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 82,
+    "completion_tokens": 17,
+    "total_tokens": 99,
+    "completion_tokens_details": {
+      "reasoning_tokens": 0,
+      "accepted_prediction_tokens": 0,
+      "rejected_prediction_tokens": 0
+    }
+  }
+}
+
+
+相关对象
+SystemMessage对象
+属性名
+类型
+是否必填
+属性说明
+content
+string
+必填
+内容
+role
+string
+必填，此处为system
+角色
+name
+string
+非必填
+名称
+AssistantMessage对象
+属性名
+类型
+是否必填
+属性说明
+content
+string or array
+必填
+内容
+role
+string
+必填，此处为assistant
+角色
+refusal
+string or null
+optional
+模型发出的拒绝消息
+name
+string
+optional
+名称
+tool_calls
+array，每一项为ToolCall对象
+optional
+模型产生的工具调用列表
+UserMessage对象
+属性名
+类型
+是否必填
+属性说明
+content
+string or array
+必填
+内容
+content.type
+string
+必填，值为 text or image_url
+
+content.text
+sring
+当content.type为text时必填
+
+content.image_url
+object
+当content.type为image_url是必填
+
+content.image_url.url
+string
+当content.type为image_url是必填
+可以是图像的URL地址，也可以是经过base64编码后的图像数据。
+content.image_url.detail
+string
+非必填
+设定图像的精细程度，值为：auto、low、high，默认auto
+role
+string
+必填，此处为user
+角色
+name
+string
+非必填
+名称
+ToolMessage对象
+属性名
+类型
+是否必填
+属性说明
+content
+string or array
+必填
+工具消息的内容
+role
+string
+必填，此处为tool
+角色
+tool_call_id
+string
+必填
+这条消息是对哪个工具调用的回复，模型返回的ToolCall对象中的id
+Tool对象
+属性名
+类型
+是否必填
+属性说明
+type
+string
+必填，此处为function
+工具类型
+function
+object
+必填
+工具函数对象
+function.name
+string
+必填
+工具函数的名称
+function.description
+string
+optional
+函数功能的描述，模型会根据这段描述来决定何时以及如何调用这个函数。
+function.parameters
+object
+optional
+函数所接受的参数，以 JSON Schema 对象的形式进行描述。有关示例，请参考指南；有关格式的详细说明，请参考 JSON Schema 参考文档。
+ToolCall对象
+属性名
+类型
+是否必填
+属性说明
+id
+string
+必填
+Id
+type
+string
+必填，此处为function
+工具类型，只支持function
+function
+
+必填
+模型需要调用的工具
+function.name
+string
+必填
+工具调用的名称
+function.arguments
+string
+必填
+模型生成的、用于调用函数的参数，采用JSON格式。
+请注意，模型生成的内容不一定总是有效的JSON，并且可能会捏造函数定义中不存在的参数。因此，在实际调用函数之前，请务必在代码中验证这些参数的有效性。
+
+Embeddings接口
+POST
+https://hk-intra-paas.transsion.com/tranai-proxy/v1/embeddings
+生成一个代表输入文本的嵌入向量。
+请求头
+参数
+类型
+是否必填
+描述
+Authorization
+string
+是
+申请的apikey（格式：Bearer $apikey）
+请求体
+名称
+类型
+必填
+长度
+默认值
+描述
+input
+string or array<string>
+是
+
+
+需要嵌入的文本内容，可以编码为字符串或令牌（token）数组。如果想在一次请求中嵌入多个文本，可以传入字符串数组或令牌数组。请注意，输入文本不能超过模型允许的最大令牌数量（对于 text-embedding-ada-002 模型，上限为 8192 个令牌），不能为空字符串，并且任何数组的维度都不能超过 2048。这里提供了一个用于计算令牌数量的 Python 代码示例。此外，某些模型可能还会限制所有输入文本加起来的总令牌数量。
+model
+string
+是
+-
+
+要使用哪个模型，请提供模型的ID，参见后面支持的embedding模型
+encoding_format
+string
+否
+
+float
+返回嵌入向量的格式。可以是float或base64。
+dimensions
+number
+否
+
+
+输出的嵌入向量应该有多少维。这个参数只在 text-embedding-3 及更新的模型中有效。
+请求体示例
+{
+    "input": "The food was delicious and the waiter...",
+    "model": "text-embedding-3-small",
+    "encoding_format": "float"
+}
+响应体示例
+{
+  "object": "list",
+  "data": [
+    {
+      "object": "embedding",
+      "embedding": [
+        0.0023064255,
+        -0.009327292,
+        .... (1536 floats total for ada-002)
+        -0.0028842222,
+      ],
+      "index": 0
+    }
+  ],
+  "model": "text-embedding-ada-002",
+  "usage": {
+    "prompt_tokens": 8,
+    "total_tokens": 8
+  }
+}
+
+
+请求示例
+TranAI proxy接口请求示例
+
+
+支持的模型 @陈岩山 
+https://transsioner.feishu.cn/sync/ZXK7dLkuzsGVjJbOTujcgQVkn0c
+各模型价格
+

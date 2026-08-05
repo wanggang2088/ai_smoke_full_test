@@ -1,0 +1,34 @@
+team: 系统应用一组
+strategy:
+  flash_concurrency: 5
+  api_concurrency_limit: 5
+  fail_fast: false
+  skip_flash_if_version_match: true
+  flash_root: true
+rom_source:
+  primary: \\10.150.98.24\sw_ver_sh
+  qualcomm_primary: \\10.150.98.24\sw_ver_qcomst
+  fallback: \\10.205.4.40\sw_version\CI
+  brands:
+  - TECNO
+  - INFINIX
+track: TEST
+tos_version: tOS17
+work_dir: work
+suite_path: smoke_cases/
+output_dir: test_results
+devices:
+- serial: 159397059A001314
+  platform: qualcomm
+  role: qualcomm_device_1
+  case_filter:
+    priority:
+    - P0
+    - P1
+- serial: 16464255C2000020
+  platform: mtk
+  role: mtk_device_1
+  case_filter:
+    priority:
+    - P0
+    - P1

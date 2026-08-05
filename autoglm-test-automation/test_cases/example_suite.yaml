@@ -1,0 +1,116 @@
+# 模块用例表 - 系统应用冒烟用例
+# 约定路径：{模块代码仓库}/smoke/cases.yaml
+# 每个模块维护一份，工具下发到模块后可本地直接运行
+
+suite:
+  name: "系统应用核心功能冒烟"
+  description: "验证系统应用（电话/短信/设置/相机）核心操作"
+  module: "system_app"           # 所属模块
+  dept_l2: "系统应用开发部"       # 所属二级部门
+  dept_l3: "系统应用一组"         # 所属三级部门
+  setup:
+    - action: "@adb:home"                          # 直通 ADB Home 键，不走大模型，~0.5s
+  teardown:
+    - action: "@adb:home"                          # 直通 ADB Home 键，不走大模型，~0.5s
+
+cases:
+  - id: "SF-202507-000666-01"
+    name: "打开设置修改语言为英文"
+    module: "Settings"
+    responsibility_field: "设置"            # 所属责任田
+    dept_l3: "系统应用一组"
+    dept_l2: "系统应用开发部"
+    level: "L1"                   # 用例等级：L1(转测门禁级) / L2(质量增强级)
+    tags: ["设置", "语言切换", "基础功能"]
+    smoke_eligible: true          # 是否可纳入冒烟场景执行
+    smoke_approved: true          # 是否已通过冒烟评审（true=已入冒烟大表）
+    device: "any"                 # 设备要求：any / real_device_only
+    priority: "P0"
+    status: "active"              # 用例状态：active / unstable / pending_review / retired
+    timeout: 120                  # 用例级超时（秒）：所有步骤累计耗时不得超过该值，超时后剩余步骤被跳过
+    steps:
+      - action: "打开设置"
+        assertion: "设置页面已打开"
+        timeout: 30                # 冷启动+桌面动画，30s 够用
+      - action: "在设置菜单中找到'系统'并点击进入"
+        assertion: "进入系统菜单页面"
+        timeout: 60                # 需要向下滚动查找，放宽一点
+      - action: "在系统菜单中找到'语言和输入法'并点击"
+        assertion: "进入语言和输入法设置页面"
+        timeout: 60
+      - action: "在语言和输入法页面中点击'语言和地区'菜单进入"
+        assertion: "进入语言和地区页面"
+        timeout: 60
+      - action: "查看当前语言；若已是英文则无需操作，否则点击选择'English'并切换为英文"
+        assertion: "系统语言为英文"
+        timeout: 60                # 语言列表可能需要滚动+切换确认
+    teardown:
+      - action: "@adb:home"
+
+  - id: "SF-202507-000667-01"
+    name: "电话拨打接听"
+    module: "Phone"
+    responsibility_field: "电话"
+    dept_l3: "系统应用一组"
+    dept_l2: "系统应用开发部"
+    level: "L1"
+    tags: ["电话", "拨打", "接听", "基础功能"]
+    smoke_eligible: true
+    smoke_approved: true
+    device: "real_device_only"    # 电话需真机+SIM卡
+    priority: "P0"
+    status: "active"
+    timeout: 60
+    steps:
+      - action: "打开电话应用"
+        assertion: "电话拨号界面已打开"
+      - action: "拨打10086"
+        assertion: "正在拨打电话"
+      - action: "等待5秒后挂断电话"
+        assertion: "电话已挂断"
+    teardown:
+      - action: "@adb:home"
+
+  - id: "SF-202507-000668-01"
+    name: "打开浏览器访问网页"
+    module: "Browser"
+    responsibility_field: "浏览器"
+    dept_l3: "系统应用二组"
+    dept_l2: "系统应用开发部"
+    level: "L2"                   # L2质量增强级，不阻断版本
+    tags: ["浏览器", "网页访问"]
+    smoke_eligible: true
+    smoke_approved: false         # 未通过冒烟评审，仅模块本地运行
+    device: "any"
+    priority: "P1"
+    status: "active"
+    timeout: 60
+    steps:
+      - action: "打开浏览器"
+        assertion: "浏览器已打开"
+      - action: "在地址栏输入 www.baidu.com 并访问"
+        assertion: "百度首页已加载"
+    teardown:
+      - action: "@adb:home"
+
+  - id: "SF-202507-000669-01"
+    name: "相机拍照"
+    module: "Camera"
+    responsibility_field: "相机"
+    dept_l3: "系统应用一组"
+    dept_l2: "系统应用开发部"
+    level: "L1"
+    tags: ["相机", "拍照", "基础功能"]
+    smoke_eligible: true
+    smoke_approved: true
+    device: "real_device_only"
+    priority: "P0"
+    status: "active"
+    timeout: 60
+    steps:
+      - action: "打开相机"
+        assertion: "相机预览界面已打开"
+      - action: "点击拍照按钮"
+        assertion: "拍照成功，照片已保存"
+    teardown:
+      - action: "@adb:home"

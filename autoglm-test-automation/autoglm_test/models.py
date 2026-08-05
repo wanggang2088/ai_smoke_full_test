@@ -59,6 +59,13 @@ class TestStep:
     # 仅当该步 assertion 未过，才退回让 agent 视觉补点一次。只给小目标 tap 步写入，
     # 导航/滑动/开关步不写（仍走视觉，避免坐标漂移误点）。
     replay_ratio: list[float] | None = None
+    # ---- 滑动坐标优先回放：归一化比例坐标（swipe 版，缺省 None 时走视觉/agent 路径）----
+    # 取值 [rx1, ry1, rx2, ry2] 或 [rx1, ry1, rx2, ry2, duration_ms]，各坐标为
+    # 录制坐标 / 屏幕尺寸的归一化比例，分辨率无关。
+    # 专治"从屏幕边缘触发侧边栏/手势导航"等 swipe 操作——agent 无法精确复现录制时的
+    # 起始点（尤其是从边缘 px 出发）。runner 读当前设备 wm size 还原像素后直接
+    # adb swipe，断言未过再视觉兜底一次（与 replay_ratio 策略对称）。
+    replay_swipe: list[float] | None = None
 
 
 @dataclass
@@ -100,6 +107,13 @@ class TestCase:
     #          适用于 toggle 开关、单选项、导航等已达目标态时重复操作会出错/无意义的场景。
     #          代价是每个有断言的步骤多一次视觉断言调用。缺省 False 时行为与既有完全一致。
     idempotent_replay: bool = False
+    # ---- 灰度阶段（决定"失败能否拦门禁"，不影响如何执行）----
+    # "shadow"      : 执行但失败不拦 MR（默认，新用例合入即此态，避免自身抖动拦住研发）
+    # "enforcing"   : 失败拦 MR（连续 10 次有效样本、稳定率 ≥98% 后由数据驱动晋级）
+    # "quarantined" : 执行但失败不拦、且不计入稳定率（抖动超阈值自动降级 / 研发手动隔离）
+    # 与 smoke_approved 是不同维度：后者是"内容评审过了"，本字段是"运行时可信度够不够"。
+    # runner 不读此字段（执行行为完全不受影响），只由上层（插件/门禁）决定结果怎么用。
+    gate_stage: str = "shadow"
 
 
 @dataclass
@@ -216,3 +230,16 @@ class RunnerConfig:
     api_key: str | None = None                 # 模型 API 密钥（仅用于预检，绝不落盘）
     api_base_url: str | None = None            # 模型 API base_url（预检用）
     api_model_name: str | None = None          # 模型名（预检用）
+    # ---- 步骤级超时重试（治「模型调用卡死」）----
+    # 线上实测 60% 的失败是 agent_steps=0 + 精准撞满超时，即卡在首次模型调用。
+    # 原先只有 case 级 max_retries，且**立即重整条重跑、无退避**，模型侧仍堵、二次必败
+    # （实测总耗时 124s/133s/179s ≈ 2×60s 全部白等）。这里加步骤级退避重试：
+    # 只重跑失败的那一步、给模型侧留恢复时间，并在重试前探活以避免硬等。
+    step_timeout_retries: int = 1               # 步骤超时后的额外重试次数（0=关闭）
+    step_retry_backoff: float = 5.0             # 首次重试前等待秒数（指数退避基准）
+    step_retry_backoff_cap: float = 30.0        # 单次退避上限
+    # ---- 用例前归位（治「上一条用例残留界面」与「刷机开机后的引导弹窗」）----
+    # 每条用例执行前先回桌面 + 清引导弹窗。放在框架层而非各用例 YAML 里，是为了
+    # 覆盖存量用例（不用逐条改 cases.yaml），且前一条用例异常退出时它的 teardown
+    # 未必执行到、设备可能停在任意界面，靠用例自己归位并不可靠。
+    case_home_reset: bool = True

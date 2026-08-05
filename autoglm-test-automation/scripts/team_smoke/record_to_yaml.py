@@ -1577,6 +1577,27 @@ def print_errors(out_path: Path, errors: list[str]) -> None:
     print(f"ℹ️  已保留 {out_path}，请修正后重跑校验。")
 
 
+def print_assertion_lint(out_path: Path) -> None:
+    """对反推产物做断言写法体检（只提示、不改退出码）。
+
+    AI 反推出的断言常把看到的界面元素一股脑列进去（「显示A、B、C等」），
+    这类断言在功能正常时也会被判否 —— 线上实测的假失败正是此类。
+    退出码语义保持不变（只有 validate_suite 决定成败），避免打破既有 CI 约定。
+    """
+    try:
+        from autoglm_test import assertion_lint
+    except Exception:  # noqa: BLE001 - lint 不可用不该影响反推结果
+        return
+    report = assertion_lint.lint_yaml_file(out_path)
+    if report.checked == 0 or report.ok:
+        if report.checked:
+            print(f"✅ {report.summary()}")
+        return
+    print("⚠️  断言写法体检（建议优化，不影响本次校验结论）：")
+    for line in assertion_lint.format_report(report, limit=10).splitlines():
+        print(f"   {line}")
+
+
 # ============================================================================
 # 默认输出路径
 # ============================================================================
@@ -1648,8 +1669,10 @@ def _orchestrate_single(args: argparse.Namespace, reverser: VisionAIReverser) ->
     errors = validate_yaml(out_path)
     if errors:
         print_errors(out_path, errors)
+        print_assertion_lint(out_path)
         return EXIT_VALIDATION_FAILED
     print(f"✅ 校验通过（0 错误）：{out_path.resolve()}")
+    print_assertion_lint(out_path)
     return EXIT_OK
 
 
@@ -1682,9 +1705,11 @@ def _orchestrate_merge(args: argparse.Namespace, reverser: VisionAIReverser) -> 
     errors = validate_yaml(out_path)
     if errors:
         print_errors(out_path, errors)
+        print_assertion_lint(out_path)
         return EXIT_VALIDATION_FAILED
     n_branches = len(case_yaml["cases"][0].get("platform_branches", []))
     print(f"✅ 跨平台合并校验通过（0 错误，platform_branches={n_branches}）：{out_path}")
+    print_assertion_lint(out_path)
     return EXIT_OK
 
 

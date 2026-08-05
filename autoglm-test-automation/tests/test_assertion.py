@@ -399,3 +399,191 @@ class TestDefaultAssertModelIsNonReasoning:
         from autoglm_test.assertion import _DEFAULT_ASSERT_MAX_TOKENS
 
         assert _DEFAULT_ASSERT_MAX_TOKENS >= 1000
+
+
+# ---------------------------------------------------------------------------
+# 抖动治理：空返回 / 截断纳入退避重试 + 裁判模型准入校验
+#
+# 背景（线上实测）：1/5 的用例因「模型返回空内容」直接降级放行（confidence=0.0）。
+# 根因是 _RETRYABLE_HINTS 只匹配**异常文本**，而空返回不抛异常、走到解析阶段才报错，
+# 那时已出了重试循环 —— 于是一次空返回就把断言放行，通过率虚高、真 bug 漏过。
+# ---------------------------------------------------------------------------
+
+from autoglm_test import assertion as A  # noqa: E402
+
+
+def _judge_client(monkeypatch, responses, *, model="glm-4.6v-flashx", max_tokens=1200,
+                  retries=2, backoff=0.0):
+    """构造 VisionJudgeClient，chat.completions.create 按 responses 依次返回/抛出。"""
+    import openai
+
+    from types import SimpleNamespace as NS
+    from unittest.mock import MagicMock as MM
+
+    monkeypatch.setattr(openai, "OpenAI", MM(return_value=NS()))
+    monkeypatch.setenv("AUTOGLM_ASSERT_MAX_RETRIES", str(retries))
+    monkeypatch.setenv("AUTOGLM_ASSERT_BACKOFF", str(backoff or 0.01))
+    monkeypatch.setattr(A.time, "sleep", lambda s: None)
+
+    jc = A.VisionJudgeClient(api_key="k", base_url="https://u", model=model,
+                             max_tokens=max_tokens)
+    calls = {"n": 0, "max_tokens": []}
+
+    def _create(**kwargs):
+        calls["n"] += 1
+        calls["max_tokens"].append(kwargs.get("max_tokens"))
+        item = responses[min(calls["n"] - 1, len(responses) - 1)]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    jc._client = SimpleNamespace(chat=SimpleNamespace(
+        completions=SimpleNamespace(create=_create)))
+    return jc, calls
+
+
+def _resp(content=None, reasoning=None, finish_reason="stop"):
+    msg = SimpleNamespace(content=content, reasoning_content=reasoning)
+    return SimpleNamespace(choices=[SimpleNamespace(message=msg,
+                                                    finish_reason=finish_reason)])
+
+
+_GOOD_JSON = '{"passed": true, "confidence": 0.9, "explanation": "已进入设置"}'
+
+
+class TestEmptyResponseRetry:
+    def test_empty_content_is_retried_then_succeeds(self, monkeypatch):
+        """空返回后重试拿到有效判定 → 不再降级放行。"""
+        jc, calls = _judge_client(monkeypatch, [_resp(""), _resp(_GOOD_JSON)])
+        resp = jc.request([{"role": "user", "content": "x"}])
+        assert calls["n"] == 2
+        assert "passed" in resp.raw_content
+
+    def test_empty_content_retries_exhausted_returns_empty(self, monkeypatch):
+        """重试用尽仍空 → 返回空内容，由上层给出明确的「空内容」错误并降级。
+
+        仍然降级是既有约定（研发确认断言无法判定算通过），但**必须先重试过**。
+        """
+        jc, calls = _judge_client(monkeypatch, [_resp("")], retries=2)
+        resp = jc.request([{"role": "user", "content": "x"}])
+        assert calls["n"] == 3          # 1 次原始 + 2 次重试
+        assert resp.raw_content.strip() == ""
+
+    def test_reasoning_content_fallback_avoids_retry(self, monkeypatch):
+        """content 空但 reasoning_content 有内容 → 直接回落解析，不浪费重试。"""
+        jc, calls = _judge_client(
+            monkeypatch, [_resp("", reasoning="判定：成立，界面已显示设置")]
+        )
+        resp = jc.request([{"role": "user", "content": "x"}])
+        assert calls["n"] == 1
+        assert "成立" in resp.raw_content
+
+    def test_empty_response_is_classified_retryable(self):
+        assert A._is_retryable_error(A.EmptyJudgeResponse("x")) is True
+
+    def test_backoff_applied_on_empty(self, monkeypatch):
+        slept: list = []
+        import openai
+        from unittest.mock import MagicMock as MM
+        monkeypatch.setattr(openai, "OpenAI", MM(return_value=SimpleNamespace()))
+        monkeypatch.setenv("AUTOGLM_ASSERT_MAX_RETRIES", "1")
+        monkeypatch.setenv("AUTOGLM_ASSERT_BACKOFF", "2.0")
+        monkeypatch.setattr(A.time, "sleep", lambda s: slept.append(s))
+        monkeypatch.setattr(A.random, "uniform", lambda a, b: 0.0)
+
+        jc = A.VisionJudgeClient(api_key="k", base_url="https://u")
+        n = {"i": 0}
+
+        def _create(**kwargs):
+            n["i"] += 1
+            return _resp("") if n["i"] == 1 else _resp(_GOOD_JSON)
+
+        jc._client = SimpleNamespace(chat=SimpleNamespace(
+            completions=SimpleNamespace(create=_create)))
+        jc.request([{"role": "user", "content": "x"}])
+        assert slept == [2.0]
+
+
+class TestTruncationRetry:
+    def test_truncated_unparsable_retries_with_bigger_max_tokens(self, monkeypatch):
+        """截断且解析不了 → 重试并抬高 max_tokens。
+
+        实测见过半截 JSON（`..."explanation": "当前界面…Google搜索`）。
+        """
+        # 必须是在 passed 字段出现**之前**就被截断的内容；若已含 `"passed": true`，
+        # _extract_result_dict 的正则兜底能救回来，那种情况按设计不重试
+        # （见 test_truncated_but_parsable_is_accepted_without_retry）。
+        truncated = "让我先分析一下这个界面，我看到顶部区域有一个状态栏，下方"
+        jc, calls = _judge_client(
+            monkeypatch, [_resp(truncated, finish_reason="length"), _resp(_GOOD_JSON)],
+            max_tokens=1200,
+        )
+        resp = jc.request([{"role": "user", "content": "x"}])
+        assert calls["n"] == 2
+        assert calls["max_tokens"][0] == 1200
+        assert calls["max_tokens"][1] == A._TRUNCATION_RETRY_MAX_TOKENS
+        assert "passed" in resp.raw_content
+
+    def test_truncated_but_parsable_is_accepted_without_retry(self, monkeypatch):
+        """截断但仍能解析出 passed → 直接采用，不浪费一次调用。"""
+        jc, calls = _judge_client(
+            monkeypatch, [_resp(_GOOD_JSON, finish_reason="length")]
+        )
+        resp = jc.request([{"role": "user", "content": "x"}])
+        assert calls["n"] == 1
+        assert "passed" in resp.raw_content
+
+    def test_truncated_response_is_classified_retryable(self):
+        assert A._is_retryable_error(A.TruncatedJudgeResponse("x")) is True
+
+    def test_is_parsable_helper(self):
+        assert A._is_parsable(_GOOD_JSON) is True
+        assert A._is_parsable('{"passed": true, "explanation": "半截') is True  # 正则兜底能抓到
+        assert A._is_parsable("") is False
+        assert A._is_parsable("完全无关的文字没有结论") is False
+
+
+class TestJudgeModelAdmission:
+    """裁判模型准入：配成推理型会让断言大面积降级放行（通过率虚高）。"""
+
+    @pytest.mark.parametrize("bad", [
+        "glm-4.5v", "GLM-4.5V", "glm-4.6v-thinking", "some-reasoner", "o1-vision", "qwq-32b",
+    ])
+    def test_rejects_reasoning_models(self, bad):
+        problem = A.validate_assert_model(bad)
+        assert problem is not None
+        assert "推理型" in problem
+        assert "AUTOGLM_ASSERT_MODEL" in problem
+
+    @pytest.mark.parametrize("ok", [
+        "glm-4.6v-flashx", "glm-4.6v-flash", "glm-4v-plus", "glm-4.1v-thinking-flash-x",
+    ])
+    def test_accepts_non_reasoning_models(self, ok):
+        # 注意：含 -thinking 的会被拦（保守），这里只验明确的非推理型
+        if "-thinking" in ok:
+            assert A.validate_assert_model(ok) is not None
+        else:
+            assert A.validate_assert_model(ok) is None
+
+    def test_empty_model_is_rejected(self):
+        assert A.validate_assert_model("") is not None
+        assert A.validate_assert_model(None) is not None
+
+    def test_client_logs_error_but_still_constructs(self, monkeypatch, caplog):
+        """准入不通过只告警不抛错 —— 抛错会被 build_judge_client 吞成 None、
+        退回 agent 当裁判，反而更隐蔽。硬失败交给插件侧 preflight。
+        """
+        import logging
+
+        import openai
+        from unittest.mock import MagicMock as MM
+
+        monkeypatch.setattr(openai, "OpenAI", MM(return_value=SimpleNamespace()))
+        with caplog.at_level(logging.ERROR):
+            jc = A.VisionJudgeClient(api_key="k", base_url="https://u", model="glm-4.5v")
+        assert jc.model == "glm-4.5v"
+        assert any("准入校验未通过" in r.getMessage() for r in caplog.records)
+
+    def test_default_model_passes_admission(self):
+        """内置默认模型必须自己能过准入（否则默认配置就是坏的）。"""
+        assert A.validate_assert_model(A._DEFAULT_ASSERT_MODEL) is None

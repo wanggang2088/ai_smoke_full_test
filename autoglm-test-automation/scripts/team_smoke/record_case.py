@@ -938,7 +938,6 @@ class UIResolver:
 # 录制开始、第一次操作之前抓取，作为 op_1 的 prev_frame（R1.2）。
 INITIAL_SCREENSHOT_NAME = "op_000_initial.png"
 
-
 # PNG 文件魔术字节（screencap 返回内容须以此开头方视为有效截图）。
 _PNG_MAGIC = b"\x89PNG"
 
@@ -1560,10 +1559,31 @@ class ModuleOwnership:
 
 # 责任模块 → 归属。键须对齐明细表「责任模块」（如 app-launcher），不要用源 Excel 的
 # Component 值（如 Launcher）。
+# 2026-06-22 扩展：增加常见系统模块映射（方案B-步骤3）。
 MODULE_OWNERSHIP: dict[str, ModuleOwnership] = {
     "app-launcher": ModuleOwnership(
         responsibility_field="桌面",
         dept_l3="桌面开发部",
+        dept_l2="系统应用开发部",
+    ),
+    "wms": ModuleOwnership(
+        responsibility_field="窗口管理",
+        dept_l3="系统框架开发部",
+        dept_l2="系统应用开发部",
+    ),
+    "systemui": ModuleOwnership(
+        responsibility_field="系统UI",
+        dept_l3="系统UI开发部",
+        dept_l2="系统应用开发部",
+    ),
+    "settings": ModuleOwnership(
+        responsibility_field="设置",
+        dept_l3="设置开发部",
+        dept_l2="系统应用开发部",
+    ),
+    "framework": ModuleOwnership(
+        responsibility_field="系统框架",
+        dept_l3="系统框架开发部",
         dept_l2="系统应用开发部",
     ),
 }

@@ -22,6 +22,20 @@ from autoglm_test.models import (
 # 有效的优先级值集合
 _VALID_PRIORITIES = {p.value for p in Priority}
 
+# 灰度阶段合法取值与默认值（对齐 YAML用例Schema规范.md §8）。
+# shadow      = 执行但失败不拦门禁（新用例默认态）
+# enforcing   = 失败拦门禁（数据驱动晋级：连续 10 次有效样本 + 稳定率 ≥98%）
+# quarantined = 执行但失败不拦、且不计入稳定率（抖动降级 / 人工隔离）
+GATE_STAGE_SHADOW = "shadow"
+GATE_STAGE_ENFORCING = "enforcing"
+GATE_STAGE_QUARANTINED = "quarantined"
+GATE_STAGES = frozenset({GATE_STAGE_SHADOW, GATE_STAGE_ENFORCING, GATE_STAGE_QUARANTINED})
+DEFAULT_GATE_STAGE = GATE_STAGE_SHADOW
+
+# setup 缺省归位动作：YAML 未写 setup 时由 loader 自动补这一步（项目规则 §6）。
+# 与 runner 的 @adb:home 直通指令一致，不走大模型。
+DEFAULT_SETUP_HOME_ACTION = "@adb:home"
+
 
 class TestCaseLoader:
     """加载和解析 YAML 格式的测试用例"""
@@ -212,6 +226,16 @@ class TestCaseLoader:
         setup = self._parse_steps(raw.get("setup", []))
         teardown = self._parse_steps(raw.get("teardown", []))
 
+        # 框架层兜底：YAML 未写 setup 时自动补一步"回桌面"（项目规则 §6 起点归位）。
+        # 为什么在 loader 而不是只靠生成期：存量已入库的 cases.yaml 大量没有 setup，
+        # 不归位就会从上一条用例残留的界面开始执行 → 点空 / 断言判否的假失败。
+        # 在这里补等于所有加载路径（执行、校验、report）看到的都是同一份归位后的用例，
+        # 不用逐个仓库改 YAML。
+        # 只在 setup **完全为空**时补：非空说明研发自己写了前置，不擅自改动其语义
+        # （首步是否归位由生成期 _ensure_setup_home 保证；runner 另有 case 前归位兜底）。
+        if not setup:
+            setup = [TestStep(action=DEFAULT_SETUP_HOME_ACTION)]
+
         # ---- 方案 B 平台分支扩展（可选，缺省时与单平台普通用例行为完全一致）----
         # 解析 platform_branches / default_branch；缺省时分别为 [] / None，
         # 顶层 steps 解析与 validate_suite 逻辑保持不变（向后兼容硬约束）。
@@ -232,6 +256,16 @@ class TestCaseLoader:
         # ---- 幂等回放开关（缺省 False；动作前先判目标态是否已成立，已成立则跳过该步）----
         idempotent_replay = bool(raw.get("idempotent_replay", False))
 
+        # ---- 灰度阶段（缺省 shadow；决定失败能否拦门禁，不影响执行行为）----
+        # 拼写错误必须报错而非静默降级：写成 "enforce"/"Shadow" 之类若被悄悄当成默认值，
+        # 会让用例意外失去（或获得）拦门禁能力，属于难以察觉的门禁强度漂移。
+        gate_stage = str(raw.get("gate_stage", DEFAULT_GATE_STAGE)).strip() or DEFAULT_GATE_STAGE
+        if gate_stage not in GATE_STAGES:
+            raise SuiteLoadError(
+                f"用例 '{case_id}' 的 'gate_stage' 取值非法"
+                f"（仅支持 {' / '.join(sorted(GATE_STAGES))}）: {gate_stage}"
+            )
+
         return TestCase(
             id=str(case_id),
             name=name,
@@ -246,6 +280,7 @@ class TestCaseLoader:
             default_branch=default_branch,
             exec_mode=exec_mode,
             idempotent_replay=idempotent_replay,
+            gate_stage=gate_stage,
         )
 
     def _parse_steps(self, raw_steps: list) -> list[TestStep]:
@@ -265,6 +300,7 @@ class TestCaseLoader:
             screenshot_after = raw_step.get("screenshot_after", True)
             idempotent = raw_step.get("idempotent", False)
             replay_ratio = self._parse_replay_ratio(raw_step.get("replay_ratio"))
+            replay_swipe = self._parse_replay_swipe(raw_step.get("replay_swipe"))
 
             steps.append(
                 TestStep(
@@ -275,6 +311,7 @@ class TestCaseLoader:
                     screenshot_after=bool(screenshot_after),
                     idempotent=bool(idempotent),
                     replay_ratio=replay_ratio,
+                    replay_swipe=replay_swipe,
                 )
             )
         return steps
@@ -303,6 +340,39 @@ class TestCaseLoader:
                 f"步骤 'replay_ratio' 取值须在 [0,1] 区间，当前: {raw!r}"
             )
         return [rx, ry]
+
+    def _parse_replay_swipe(self, raw) -> list[float] | None:
+        """解析步骤的 ``replay_swipe``（滑动坐标优先回放）。
+
+        缺省（None）时返回 None，步骤走原视觉/agent 路径，与既有用例完全兼容。
+        非空时必须是 ``[rx1, ry1, rx2, ry2]`` 或 ``[rx1, ry1, rx2, ry2, duration_ms]``，
+        前四个元素为 [0,1] 区间的归一化比例坐标，duration_ms 为正整数（毫秒，缺省 300）。
+        """
+        if raw is None:
+            return None
+        if not isinstance(raw, (list, tuple)) or len(raw) not in (4, 5):
+            raise SuiteLoadError(
+                f"步骤 'replay_swipe' 必须是 [rx1,ry1,rx2,ry2] 或"
+                f" [rx1,ry1,rx2,ry2,duration_ms] 列表，当前: {raw!r}"
+            )
+        try:
+            vals = [float(v) for v in raw]
+        except (TypeError, ValueError) as exc:
+            raise SuiteLoadError(
+                f"步骤 'replay_swipe' 的元素必须是数字，当前: {raw!r}"
+            ) from exc
+
+        rx1, ry1, rx2, ry2 = vals[0], vals[1], vals[2], vals[3]
+        for name, v in (("rx1", rx1), ("ry1", ry1), ("rx2", rx2), ("ry2", ry2)):
+            if not (0.0 <= v <= 1.0):
+                raise SuiteLoadError(
+                    f"步骤 'replay_swipe' 坐标 {name}={v} 须在 [0,1] 区间，当前: {raw!r}"
+                )
+        if len(vals) == 5 and vals[4] <= 0:
+            raise SuiteLoadError(
+                f"步骤 'replay_swipe' 的 duration_ms 必须为正数，当前: {raw!r}"
+            )
+        return vals
 
     def _parse_platform_branches(
         self, raw_branches: list, case_id: str

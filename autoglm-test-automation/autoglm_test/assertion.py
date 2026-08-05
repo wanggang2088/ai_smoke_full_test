@@ -74,6 +74,54 @@ _RETRYABLE_HINTS = (
 )
 
 
+class EmptyJudgeResponse(Exception):
+    """裁判模型返回空内容（content 与 reasoning_content 均为空）。
+
+    单独成类是为了**纳入退避重试**。原先这种情况不抛异常、直接返回空串，
+    走到 _parse_response 才抛 AssertionCheckError —— 那时已经出了重试循环，
+    于是一次空返回就把断言降级放行（confidence=0.0）。线上实测 1/5 的用例栽在这里。
+    """
+
+
+class TruncatedJudgeResponse(Exception):
+    """裁判返回被 max_tokens 截断（finish_reason=length）且内容无法解析。
+
+    实测见过被截断的半截 JSON（`{"passed": true, ..., "explanation": "当前界面…Google搜索`），
+    侥幸能解析时不重试；解析不了就重试并临时抬高 max_tokens。
+    """
+
+
+# 截断重试时把 max_tokens 抬到这个上限（只在该次重试生效，不改实例配置）
+_TRUNCATION_RETRY_MAX_TOKENS = 2000
+
+# ---- 裁判模型准入（不得配成推理型）----
+# 推理型模型把思考放 reasoning_content、答案放 content，max_tokens 会被思考吃光
+# 导致 content 为空 → 断言大面积降级放行。这类模型**不适合**当裁判。
+# 之前这条只写在注释里，线上照样配错，故做成可校验的名单。
+_REASONING_MODEL_HINTS = ("glm-4.5v", "glm-4.6v-thinking", "-thinking", "-reasoner", "o1", "qwq")
+# 已验证可用作裁判的非推理视觉模型前缀（仅用于提示，不做强白名单以免挡住新模型）
+_KNOWN_GOOD_JUDGE_MODELS = ("glm-4.6v-flashx", "glm-4.6v-flash", "glm-4v-plus", "glm-4.1v")
+
+
+def validate_assert_model(model: str) -> str | None:
+    """校验裁判模型是否适合做断言判定；有问题返回可读原因，正常返回 None。
+
+    只拦**已知会导致 content 为空**的推理型模型，不做强白名单 —— 否则新模型上线就被挡住。
+    """
+    name = str(model or "").strip().lower()
+    if not name:
+        return "未指定断言裁判模型"
+    for hint in _REASONING_MODEL_HINTS:
+        if hint in name:
+            return (
+                f"断言裁判模型 '{model}' 是推理型：思考占用 max_tokens 会让 content 返回空，"
+                "导致断言大面积「无法解析→降级放行」（通过率虚高、真 bug 漏过）。"
+                f"请改用非推理视觉模型，如 {_KNOWN_GOOD_JUDGE_MODELS[0]}"
+                "（环境变量 AUTOGLM_ASSERT_MODEL）"
+            )
+    return None
+
+
 def _retry_config() -> tuple[int, float]:
     """读取重试次数 / 基准退避（环境变量可覆盖，非法值回退默认）。"""
     try:
@@ -89,6 +137,9 @@ def _retry_config() -> tuple[int, float]:
 
 def _is_retryable_error(exc: Exception) -> bool:
     """判断异常是否为限流 / 瞬时错误（值得退避重试）。"""
+    # 空返回与截断：同属"再试一次很可能就好"的瞬时问题，必须重试而不是降级放行
+    if isinstance(exc, (EmptyJudgeResponse, TruncatedJudgeResponse)):
+        return True
     status = getattr(exc, "status_code", None)
     if status is None:
         status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -226,6 +277,14 @@ def _extract_result_dict(raw_content: str) -> dict:
     raise ValueError("无法从模型返回中提取断言结果（既非 JSON 也无 passed 字段）")
 
 
+def _is_parsable(raw_content: str) -> bool:
+    """内容是否能提取出判定结果（用于判断截断输出是否还救得回来）。"""
+    try:
+        return "passed" in _extract_result_dict(raw_content)
+    except (ValueError, TypeError):
+        return False
+
+
 def _parse_response(raw_content: str, assertion: str) -> AssertResult:
     """解析模型返回，构建 AssertResult（容错：兼容自由文本/markdown/JSON）。
 
@@ -341,6 +400,12 @@ class VisionJudgeClient:
         self.model = model or os.environ.get("AUTOGLM_ASSERT_MODEL", _DEFAULT_ASSERT_MODEL)
         self.max_tokens = max_tokens
         self.temperature = temperature
+        # 准入校验：配成推理型模型会让断言大面积降级放行（通过率虚高）。
+        # 这里只告警不抛错 —— 抛错会被 build_judge_client 吞成 None、退回 agent 当裁判，
+        # 反而更隐蔽。硬失败由插件侧 preflight（env_check）负责，那里能归因 platform_failure。
+        problem = validate_assert_model(self.model)
+        if problem:
+            logger.error("断言裁判模型准入校验未通过: %s", problem)
         # 限流/瞬时错误自动重试配置（环境变量可覆盖）。
         self.max_retries, self.backoff = _retry_config()
 
@@ -348,15 +413,19 @@ class VisionJudgeClient:
         # 对限流(429)/5xx/超时做指数退避重试：裁判模型在并发高时常返回
         # 429「访问量过大」，单次失败会让断言降级放行、幂等前置失灵（把 toggle 点反）。
         last_exc: Exception | None = None
+        # 截断重试时临时抬高的 max_tokens（只在本次调用内生效，不改实例配置）
+        max_tokens = self.max_tokens
         for attempt in range(self.max_retries + 1):
+            is_last = attempt >= self.max_retries
             try:
                 resp = self._client.chat.completions.create(
                     model=self.model,
                     messages=messages,
-                    max_tokens=self.max_tokens,
+                    max_tokens=max_tokens,
                     temperature=self.temperature,
                 )
                 msg = resp.choices[0].message
+                finish_reason = getattr(resp.choices[0], "finish_reason", None)
                 content = getattr(msg, "content", None) or ""
                 # 推理型模型（如 glm-4.5v）把思考过程放 reasoning_content、答案放 content；
                 # 若 max_tokens 被思考吃光，content 会是空串。此时回落读 reasoning_content —
@@ -368,25 +437,48 @@ class VisionJudgeClient:
                         logger.warning(
                             "断言裁判 content 为空（疑似推理型模型 %s 的思考占满 max_tokens=%s），"
                             "回落使用 reasoning_content 解析",
-                            self.model, self.max_tokens,
+                            self.model, max_tokens,
                         )
                         content = reasoning
+                    elif not is_last:
+                        # 两个字段都空 → 抛可重试异常进重试循环。
+                        # 原先这里只 log 然后返回空串，出了循环才报错，等于一次空返回就降级放行。
+                        raise EmptyJudgeResponse(
+                            f"content 与 reasoning_content 均为空"
+                            f"（model={self.model}, max_tokens={max_tokens}, "
+                            f"finish_reason={finish_reason}）"
+                        )
                     else:
                         logger.warning(
-                            "断言裁判返回空内容（model=%s, max_tokens=%s, finish_reason=%s）："
-                            "content 与 reasoning_content 均为空",
-                            self.model, self.max_tokens,
-                            getattr(resp.choices[0], "finish_reason", None),
+                            "断言裁判返回空内容且重试已用尽（model=%s, max_tokens=%s, "
+                            "finish_reason=%s）",
+                            self.model, max_tokens, finish_reason,
                         )
+
+                # 截断：内容能解析就照用（实测半截 JSON 常仍可解析）；解析不了才重试并抬 max_tokens
+                if (
+                    str(finish_reason or "").lower() == "length"
+                    and str(content).strip()
+                    and not _is_parsable(content)
+                    and not is_last
+                ):
+                    bumped = max(max_tokens, _TRUNCATION_RETRY_MAX_TOKENS)
+                    raise TruncatedJudgeResponse(
+                        f"输出被 max_tokens={max_tokens} 截断且无法解析，"
+                        f"下次重试抬到 {bumped}；内容前 80 字: {str(content)[:80]}"
+                    )
+
                 return _JudgeResponse(str(content))
             except Exception as exc:  # noqa: BLE001 - 统一判定是否可重试
                 last_exc = exc
                 if attempt < self.max_retries and _is_retryable_error(exc):
+                    if isinstance(exc, TruncatedJudgeResponse):
+                        max_tokens = max(max_tokens, _TRUNCATION_RETRY_MAX_TOKENS)
                     wait = min(self.backoff * (2 ** attempt), _ASSERT_BACKOFF_CAP)
                     wait += random.uniform(0.0, 0.5 * self.backoff)  # 抖动，错峰退避
                     logger.warning(
-                        "断言裁判限流/瞬时错误，第 %d/%d 次重试，%.1fs 后重试: %s",
-                        attempt + 1, self.max_retries, wait, exc,
+                        "断言裁判瞬时问题（%s），第 %d/%d 次重试，%.1fs 后重试: %s",
+                        type(exc).__name__, attempt + 1, self.max_retries, wait, exc,
                     )
                     time.sleep(wait)
                     continue

@@ -31,6 +31,17 @@ from autoglm_test.assertion import AssertionChecker
 from autoglm_test.runner import TestRunner
 from autoglm_test.reporter import TestReporter
 from autoglm_test.filter import filter_cases
+from autoglm_test.screenshot_diagnostics import (
+    ScreenshotDiagnostics,
+    ScreenshotDiagnosis,
+)
+from autoglm_test.api_probe import APIProbe, APIProbeResult
+from autoglm_test.agent_telemetry import AgentTelemetry, sanitize_action_result
+from autoglm_test.diagnostic_artifact import (
+    DiagnosticArtifact,
+    ArtifactWriteResult,
+    write_artifact,
+)
 
 __all__ = [
     "Priority",
@@ -59,4 +70,13 @@ __all__ = [
     "TestRunner",
     "TestReporter",
     "filter_cases",
+    "ScreenshotDiagnostics",
+    "ScreenshotDiagnosis",
+    "APIProbe",
+    "APIProbeResult",
+    "AgentTelemetry",
+    "sanitize_action_result",
+    "DiagnosticArtifact",
+    "ArtifactWriteResult",
+    "write_artifact",
 ]

@@ -177,6 +177,39 @@ _ADB_KEYEVENT_MAP = {
 #   持久的系统「声音设置」页面。音量键弹出的迷你音量面板 3~5s 自动消失,
 #   撑不到下一步 AI 动作,故凡需在音量界面做后续操作的用例,改用本指令打开
 #   持久声音设置页再操作(project-rules §6)。
+# @adb:dismiss_popups —— 清掉刷机开机后的引导/教程弹窗。
+#
+# 背景：整机刷机 + 跳 OOBE 后，Launcher 等应用仍会弹首次使用引导（实测见过
+# "How can I move icons in bulk?" + Skip/Next 的教程弹窗）。这类弹窗盖在桌面上，
+# 会让后续所有步骤点空、断言判否 —— 属于典型的环境噪声导致的假失败。
+#
+# 关闭按钮文案按**优先级**匹配（越靠前越优先）：
+#   1. 明确的"跳过/关闭"语义 —— 一定是关闭弹窗
+#   2. "知道了/好的" —— 确认型关闭
+#   3. "以后再说/暂不" —— 延后型关闭
+# **刻意不含 "Next" / "下一步" / "继续"**：那是翻页而非关闭，点了会走进更多引导页。
+# 也刻意不含 "允许/Allow"：权限弹窗不该被自动点掉（可能授出不该给的权限）。
+_POPUP_DISMISS_TEXTS = (
+    # 跳过类（最安全，明确表示不看引导）
+    "skip", "跳过", "跳過",
+    # 关闭类
+    "close", "关闭", "關閉", "×", "✕",
+    # 确认知晓类
+    "got it", "gotit", "知道了", "我知道了", "好的", "明白了", "ok", "确定", "確定",
+    # 延后类
+    "以后再说", "稍后", "暂不", "暫不", "not now", "later", "no thanks", "不用了",
+    # 完成类（引导最后一页）
+    "done", "finish", "完成", "开始使用", "開始使用", "start",
+)
+# 单次清理最多点几个弹窗（教程弹窗会连环出现，但也要防死循环）
+_POPUP_MAX_ROUNDS = 3
+# 两类 uiautomator dump 用**不同**的设备临时文件名，互不干扰，也便于测试精确区分
+# "这次 dump 是为了找桌面空白点" 还是 "为了找弹窗关闭按钮"。
+_POPUP_DUMP_REMOTE = "/sdcard/_popup_dump.xml"
+_EDIT_MODE_DUMP_REMOTE = "/sdcard/_edit_mode_dump.xml"
+
+_ADB_DISMISS_POPUP_KEYS = {"dismiss_popups", "dismiss_popup", "clear_popups"}
+
 _ADB_SHELL_SEQUENCES = {
     "rotate_portrait": [
         ["settings", "put", "system", "accelerometer_rotation", "0"],
@@ -572,8 +605,11 @@ class TestRunner:
             #    否则若该步带 replay_ratio（小目标 tap），走「坐标优先」直接 adb tap
             used_replay_tap = False
             replay_ratio = getattr(step, "replay_ratio", None)
+            replay_swipe = getattr(step, "replay_swipe", None)
             is_natural_language = (
-                not step.action.startswith(ADB_SHORTCUT_PREFIX) and not replay_ratio
+                not step.action.startswith(ADB_SHORTCUT_PREFIX)
+                and not replay_ratio
+                and not replay_swipe
             )
             # 需求 17：首个自然语言步骤执行前做模型 API 预检；未就绪则本步及后续
             #          自然语言步骤按分类快速失败（ERROR），@adb/坐标步不受影响。
@@ -601,13 +637,23 @@ class TestRunner:
                 self._run_replay_tap(replay_ratio, step.timeout, step.action)
                 used_replay_tap = True
                 agent_steps = 0
+            elif replay_swipe:
+                # 滑动坐标优先：把归一化比例坐标还原为像素直接 adb swipe
+                # （专治从屏幕边缘触发侧边栏/手势导航等 swipe 操作）。断言未过再视觉兜底。
+                self._run_replay_swipe(replay_swipe, step.timeout, step.action)
+                used_replay_tap = True  # 复用同一「坐标优先+视觉兜底」逻辑
+                agent_steps = 0
             elif exec_mode == "replay":
                 # 逐步回放：只让 agent 看当前屏执行一个原子动作就返回，不自治多步、
                 # 不提前 finish（录制反推用例专用，避免越权破坏录制步骤序列）。
-                agent_result = self._run_agent_single_step(step.action, step.timeout)
+                agent_result = self._retry_on_timeout(
+                    self._run_agent_single_step, step.action, step.timeout
+                )
                 agent_steps = agent_result.steps
             else:
-                agent_result = self._run_agent_with_timeout(step.action, step.timeout)
+                agent_result = self._retry_on_timeout(
+                    self._run_agent_with_timeout, step.action, step.timeout
+                )
                 agent_steps = agent_result.steps
 
             # 3. 检查步数超限
@@ -633,7 +679,6 @@ class TestRunner:
                 step.assertion
                 and status == StepStatus.PASSED
                 and self.assertion_checker
-                and not step.action.startswith(ADB_SHORTCUT_PREFIX)
             ):
                 latest = (
                     self.screenshot_manager.get_latest()
@@ -719,6 +764,70 @@ class TestRunner:
             screenshot_diagnosis=screenshot_diagnosis,
             diagnostic=step_diagnostic,
         )
+
+    def _retry_on_timeout(self, runner_fn, action: str, timeout: int) -> AgentResult:
+        """执行 agent 步骤；超时则退避重试（治「模型调用卡死」）。
+
+        为什么要在**步骤级**重试：线上实测 60% 的失败是 `agent_steps=0` + 精准撞满超时，
+        也就是卡在首次模型调用上。原先只有 case 级重试，且立即把整条用例重跑、无退避 ——
+        模型侧还堵着，二次必然再等满一个超时（实测总耗时 124s/133s/179s 全部白等）。
+        这里只重跑失败的那一步，并在重试前退避，给模型侧留恢复时间。
+
+        重试前先探活：模型 API 已经不可用时立刻放弃，不再白等一个完整 timeout。
+        探活不通属执行链路问题，由上层归因 platform_failure（不拦门禁）。
+
+        注意：超时的 daemon 线程无法强杀，卡住的 HTTP 调用会继续跑完。退避同时也是给
+        这条僵尸调用让路，避免立刻并发下一次请求、加剧拥塞。
+        """
+        retries = max(0, int(getattr(self.config, "step_timeout_retries", 0) or 0))
+        backoff = float(getattr(self.config, "step_retry_backoff", 5.0) or 5.0)
+        cap = float(getattr(self.config, "step_retry_backoff_cap", 30.0) or 30.0)
+
+        last_exc: StepTimeoutError | None = None
+        for attempt in range(retries + 1):
+            try:
+                return runner_fn(action, timeout)
+            except StepTimeoutError as exc:
+                last_exc = exc
+                if attempt >= retries:
+                    raise
+                # 探活：API 已挂就别再白等一个 timeout（快速失败优于硬等）
+                probe_error = self._probe_before_retry()
+                if probe_error is not None:
+                    logger.warning(
+                        "步骤超时后探活未通过，放弃重试（快速失败）: %s | %s",
+                        action[:40], probe_error,
+                    )
+                    raise
+                wait = min(backoff * (2 ** attempt), cap)
+                logger.warning(
+                    "步骤执行超时（第 %d/%d 次重试），%.1fs 后重试: %s",
+                    attempt + 1, retries, wait, action[:40],
+                )
+                time.sleep(wait)
+                # 重置 agent：不清历史会把上一次的 step_count/上下文带进重试
+                try:
+                    self.agent.reset()
+                except Exception as reset_exc:  # noqa: BLE001 - reset 失败不应掩盖超时
+                    logger.warning("重试前 agent.reset() 失败: %s", reset_exc)
+        # 理论不可达（循环内要么 return 要么 raise）
+        raise last_exc  # type: ignore[misc]
+
+    def _probe_before_retry(self) -> str | None:
+        """重试前探活模型 API；就绪返回 None，否则返回原因。
+
+        未启用 api_probe 时返回 None（视为"未知即放行"），保持与既有行为一致 ——
+        没有探活能力时不该因此拒绝重试。
+        """
+        if self.api_probe is None:
+            return None
+        try:
+            result = self.api_probe.probe()
+        except Exception as exc:  # noqa: BLE001 - 探活自身异常不应崩溃执行
+            return f"探活异常（{type(exc).__name__}）"
+        if not getattr(result, "ready", False):
+            return f"探活未通过（{getattr(result, 'classification', 'API_NOT_READY')}）"
+        return None
 
     def _ensure_api_probed(self) -> str | None:
         """首个自然语言步骤前做一次模型 API 预检（需求 17）。
@@ -844,6 +953,46 @@ class TestRunner:
         # 等点击后界面响应稳定，再交后续断言截图
         time.sleep(0.8)
 
+    def _run_replay_swipe(
+        self, replay_swipe: list[float], timeout: int, action: str
+    ) -> None:
+        """坐标优先滑动回放：把归一化比例坐标 ``[rx1,ry1,rx2,ry2(,dur)]`` 还原为像素并 adb swipe。
+
+        分辨率无关：回放时读当前设备 ``wm size`` 还原像素，换分辨率自动缩放。专治
+        "从屏幕边缘触发侧边栏/手势导航"等 swipe 操作——agent 无法精确复现录制时的
+        起始点（尤其是从边缘 px 出发）。断言未过由调用方走视觉兜底。
+        duration_ms 缺省 300ms，可通过第五个元素覆盖。
+        """
+        try:
+            rx1, ry1 = float(replay_swipe[0]), float(replay_swipe[1])
+            rx2, ry2 = float(replay_swipe[2]), float(replay_swipe[3])
+            duration_ms = int(replay_swipe[4]) if len(replay_swipe) >= 5 else 300
+        except (TypeError, ValueError, IndexError) as exc:
+            raise ValueError(f"非法 replay_swipe: {replay_swipe!r}") from exc
+
+        adb_timeout = max(5, timeout)
+        width, height = self._get_screen_size(adb_timeout, action)
+
+        def _px(r: float, dim: int) -> int:
+            return max(0, min(dim - 1, int(round(min(max(r, 0.0), 1.0) * dim))))
+
+        x1, y1 = _px(rx1, width), _px(ry1, height)
+        x2, y2 = _px(rx2, width), _px(ry2, height)
+
+        logger.info(
+            "replay 坐标滑动: ratio=(%.4f,%.4f)→(%.4f,%.4f) dur=%dms"
+            " → (%d,%d)→(%d,%d) @ %dx%d | %s",
+            rx1, ry1, rx2, ry2, duration_ms,
+            x1, y1, x2, y2, width, height, action[:40],
+        )
+        self._adb_run(
+            ["shell", "input", "swipe",
+             str(x1), str(y1), str(x2), str(y2), str(duration_ms)],
+            adb_timeout, action,
+        )
+        # 等滑动后界面响应稳定，再交后续断言截图
+        time.sleep(0.8)
+
     def _run_vision_fallback(
         self, step: TestStep, exec_mode: str
     ) -> tuple[AssertResult | None, list[str]]:
@@ -894,8 +1043,19 @@ class TestRunner:
           - shell 序列(屏幕旋转等物理操作): @adb:rotate_landscape / @adb:rotate_portrait / @adb:rotate_auto
           - 整机重启: @adb:reboot
           - 桌面编辑模式: @adb:edit_mode
+          - 清引导弹窗: @adb:dismiss_popups
           - 文件传输: @adb:push <local_path> <remote_path> / @adb:pull <remote_path> <local_path>
           - 自定义 shell: @adb:shell <command>
+
+        **大小写处理**：`raw_key` 仅用于匹配指令关键字（大小写不敏感，方便书写），
+        `raw` 保留原始大小写供带参数的指令使用。二者必须分开 —— 早前把 `raw` 整体
+        `.lower()` 会连参数一起转小写，导致：
+            @adb:shell pm clear com.transsion.XOSLauncher
+              → 实际执行 pm clear com.transsion.xoslauncher（包名不存在，静默失败）
+            @adb:push D:\\Cases\\Test.apk /sdcard/Test.apk
+              → 路径大小写被破坏，Linux 侧设备上直接找不到文件
+        Android 包名、类名、文件路径都是大小写敏感的，这类破坏只在运行期暴露、
+        且报错信息看不出真因，排查成本极高。
 
         返回 agent_steps（恒为 0，表示没有走大模型）。未识别的指令会抛出
         ValueError 由上层当普通错误捕获。
@@ -903,28 +1063,29 @@ class TestRunner:
         raw = action[len(ADB_SHORTCUT_PREFIX):].strip()
         if not raw:
             raise ValueError(f"无效的 @adb 指令: {action!r}")
+        raw_key = raw.lower()      # 只用于无参数指令的关键字匹配
 
         adb_timeout = max(5, timeout)
 
         # 1) keyevent 类：@adb:home / @adb:back
-        if raw in _ADB_KEYEVENT_MAP:
+        if raw_key in _ADB_KEYEVENT_MAP:
             self._adb_run(
-                ["shell", "input", "keyevent", _ADB_KEYEVENT_MAP[raw]],
+                ["shell", "input", "keyevent", _ADB_KEYEVENT_MAP[raw_key]],
                 adb_timeout, action,
             )
             time.sleep(0.5)
             return 0
 
         # 2) shell 序列类：屏幕旋转等物理操作
-        if raw in _ADB_SHELL_SEQUENCES:
-            for shell_args in _ADB_SHELL_SEQUENCES[raw]:
+        if raw_key in _ADB_SHELL_SEQUENCES:
+            for shell_args in _ADB_SHELL_SEQUENCES[raw_key]:
                 self._adb_run(["shell", *shell_args], adb_timeout, action)
             # 旋转后等动画+重布局稳定,再交给后续断言截图
             time.sleep(1.5)
             return 0
 
         # 3) 整机重启类：@adb:reboot
-        if raw in _ADB_REBOOT_KEYS:
+        if raw_key in _ADB_REBOOT_KEYS:
             reboot_timeout = max(180, timeout)
             self._adb_run(["reboot"], adb_timeout, action)
             # 等设备重新上线,再等开机完成
@@ -934,12 +1095,30 @@ class TestRunner:
             return 0
 
         # 4) 桌面编辑模式类：@adb:edit_mode（长按桌面空白处进入编辑模式）
-        if raw in _ADB_EDIT_MODE_KEYS:
+        if raw_key in _ADB_EDIT_MODE_KEYS:
             self._enter_edit_mode(adb_timeout, action)
             return 0
 
-        # 5) 文件传输类：@adb:push / @adb:pull
-        if raw.startswith("push "):
+        # 4.5) 清引导弹窗类：@adb:dismiss_popups（刷机开机后的首次使用教程弹窗）
+        if raw_key in _ADB_DISMISS_POPUP_KEYS:
+            self._dismiss_popups(adb_timeout, action)
+            return 0
+
+        # 5) 文件传输类：@adb:push <local> <remote> / @adb:pull <remote> <local>
+        # 带参数的指令漏写参数：给出「缺参数」而不是「未支持的指令」。
+        # raw 已 strip 过，所以 "shell"/"push"/"pull" 后不可能残留空格，
+        # 下面 startswith("shell ") 这类判断对裸关键字一律为假 —— 不单独拦的话
+        # 会掉到函数末尾报「未支持的 @adb 指令」，而用户明明写的是支持的指令、
+        # 只是忘了参数，照着报错去查会完全跑偏。
+        if raw_key in ("shell", "push", "pull"):
+            raise ValueError(
+                f"@adb:{raw_key} 缺少参数: {action!r}（"
+                f"用法 @adb:shell <command> / @adb:push <local> <remote> / "
+                f"@adb:pull <remote> <local>）"
+            )
+
+        # 判断用 raw_key（大小写不敏感），取参数用 raw（保留原始大小写）
+        if raw_key.startswith("push "):
             parts = raw[5:].strip().split(None, 1)
             if len(parts) != 2:
                 raise ValueError(f"@adb:push 格式错误，应为 '@adb:push <local> <remote>': {action!r}")
@@ -947,7 +1126,7 @@ class TestRunner:
             self._adb_run(["push", local_path, remote_path], adb_timeout, action)
             return 0
 
-        if raw.startswith("pull "):
+        if raw_key.startswith("pull "):
             parts = raw[5:].strip().split(None, 1)
             if len(parts) != 2:
                 raise ValueError(f"@adb:pull 格式错误，应为 '@adb:pull <remote> <local>': {action!r}")
@@ -956,7 +1135,7 @@ class TestRunner:
             return 0
 
         # 6) 自定义 shell 命令类：@adb:shell <command>
-        if raw.startswith("shell "):
+        if raw_key.startswith("shell "):
             shell_cmd = raw[6:].strip()
             if not shell_cmd:
                 raise ValueError(f"@adb:shell 命令不能为空: {action!r}")
@@ -1055,7 +1234,7 @@ class TestRunner:
             # uiautomator dump 到设备临时文件再 cat 出来：直接 dump 到 /dev/tty
             # 在 adb 非交互模式下拿不到内容，必须落文件再读。用单条 shell 串联，
             # 末尾 rm 清理，避免在设备上留下临时文件。
-            remote = "/sdcard/_edit_mode_dump.xml"
+            remote = _EDIT_MODE_DUMP_REMOTE
             out = self._adb_run(
                 [
                     "shell",
@@ -1081,6 +1260,137 @@ class TestRunner:
 
 
 
+    def _dismiss_popups(self, timeout: int, action: str) -> int:
+        """清掉当前界面的引导/教程弹窗，返回实际点掉的个数。
+
+        刷机 + 跳 OOBE 后 Launcher 等应用仍会弹首次使用引导（实测："How can I move
+        icons in bulk?" + Skip/Next）。弹窗盖在桌面上会让后续步骤全部点空、断言判否，
+        是典型的环境噪声导致的假失败。
+
+        策略：`uiautomator dump` 找可点击且文案命中关闭词的控件 → 点其中心 → 重复至
+        无弹窗（教程会连环出现）。**找不到已知关闭按钮就什么都不做** —— 不盲按 BACK，
+        因为 BACK 在某些界面会退出应用、把设备带到未预期状态，比留着弹窗更糟。
+
+        全程异常吞掉：这是环境清理的尽力而为，不该因为它失败而让用例判错。
+        """
+        dismissed = 0
+        for round_no in range(_POPUP_MAX_ROUNDS):
+            hit = self._find_dismiss_button(timeout, action)
+            if hit is None:
+                break
+            x, y, label = hit
+            try:
+                self._adb_run(
+                    ["shell", "input", "tap", str(x), str(y)], timeout, action
+                )
+            except Exception as exc:  # noqa: BLE001 - 清理失败不该影响用例结论
+                logger.warning("点击弹窗关闭按钮失败: %s", exc)
+                break
+            dismissed += 1
+            logger.info(
+                "已清理引导弹窗[%d/%d]：点击 '%s' @(%d,%d)",
+                round_no + 1, _POPUP_MAX_ROUNDS, label, x, y,
+            )
+            time.sleep(1.0)  # 等弹窗关闭动画 + 下一个弹窗（若有）渲染出来
+        if dismissed:
+            logger.info("弹窗清理完成，共关闭 %d 个", dismissed)
+        return dismissed
+
+    def _find_dismiss_button(
+        self, timeout: int, action: str
+    ) -> tuple[int, int, str] | None:
+        """dump 控件树，找出优先级最高的"关闭弹窗"按钮中心点。
+
+        返回 (x, y, 命中文案)；没有弹窗或 dump 失败返回 None。
+        按 _POPUP_DISMISS_TEXTS 的顺序取优先级（Skip 优先于 OK，绝不匹配 Next）。
+        """
+        try:
+            xml = self._adb_run(
+                [
+                    "shell",
+                    f"uiautomator dump {_POPUP_DUMP_REMOTE} >/dev/null 2>&1; "
+                    f"cat {_POPUP_DUMP_REMOTE}; rm -f {_POPUP_DUMP_REMOTE}",
+                ],
+                timeout, action,
+            )
+        except Exception as exc:  # noqa: BLE001 - dump 失败视为无弹窗
+            logger.warning("弹窗检测 dump 失败，跳过清理: %s", exc)
+            return None
+
+        nodes = self._parse_clickable_texts(xml)
+        if not nodes:
+            return None
+
+        # 按关闭词优先级找：外层循环走关键词，保证 Skip 比 OK 先被选中
+        for keyword in _POPUP_DISMISS_TEXTS:
+            for label, (x1, y1, x2, y2) in nodes:
+                if keyword in label.strip().lower():
+                    return (x1 + x2) // 2, (y1 + y2) // 2, label
+        return None
+
+    @staticmethod
+    def _parse_clickable_texts(xml: str) -> list[tuple[str, tuple[int, int, int, int]]]:
+        """从 uiautomator XML 里抽出「可点击 + 有文案」的控件 (文案, bounds)。
+
+        文案取 text，为空时回退 content-desc（很多图标按钮只有 content-desc）。
+        只要 clickable=true 的节点：不可点的纯文本标题不该被当成按钮。
+        """
+        results: list[tuple[str, tuple[int, int, int, int]]] = []
+        for m in re.finditer(r"<node\b[^>]*/?>", xml or ""):
+            tag = m.group(0)
+            if 'clickable="true"' not in tag:
+                continue
+            text_m = re.search(r'\btext="([^"]*)"', tag)
+            desc_m = re.search(r'\bcontent-desc="([^"]*)"', tag)
+            label = (text_m.group(1) if text_m else "") or (
+                desc_m.group(1) if desc_m else ""
+            )
+            if not label.strip():
+                continue
+            b = re.search(r'\bbounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', tag)
+            if not b:
+                continue
+            x1, y1, x2, y2 = (int(g) for g in b.groups())
+            if x2 <= x1 or y2 <= y1:
+                continue
+            results.append((label, (x1, y1, x2, y2)))
+        return results
+
+    @staticmethod
+    def _setup_starts_with_home(case: TestCase) -> bool:
+        """用例 setup 首步是否已是 @adb:home（用于跳过重复归位）。"""
+        setup = list(getattr(case, "setup", None) or [])
+        if not setup:
+            return False
+        first = str(getattr(setup[0], "action", "") or "").strip().lower()
+        return first in (f"{ADB_SHORTCUT_PREFIX}home", f"{ADB_SHORTCUT_PREFIX}home ")
+
+    def _reset_to_home(self, timeout: int = 15, *, skip_home: bool = False) -> None:
+        """用例执行前把设备归位到干净桌面：回桌面 + 清引导弹窗。
+
+        为什么放在 runner 而不是只靠用例 YAML 写 setup：
+          1. **覆盖存量用例** —— 已入库的 cases.yaml 不用逐条改就能受益；
+          2. 弹窗清理逻辑复杂且每条用例都一样，重复写进 YAML 不现实；
+          3. 前一条用例若异常退出（超时/崩在半途），设备可能停在任意界面，
+             靠该用例自己的 teardown 归位并不可靠。
+
+        `skip_home=True` 时只清弹窗、不重复按 home（用例 setup 自己已经写了 home）。
+        异常全部吞掉：归位是尽力而为，不该因它失败而让用例判错。
+        """
+        if not skip_home:
+            try:
+                self._adb_run(
+                    ["shell", "input", "keyevent", _ADB_KEYEVENT_MAP["home"]],
+                    timeout, "@adb:home(用例前归位)",
+                )
+                time.sleep(0.5)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("用例前归位（回桌面）失败: %s", exc)
+        try:
+            self._dismiss_popups(timeout, "@adb:dismiss_popups(用例前归位)")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("用例前归位（清弹窗）失败: %s", exc)
+
     def _get_screen_size(self, timeout: int, action: str) -> tuple[int, int]:
         """读取设备分辨率，返回 (width, height)。解析失败回退 1080x2400。"""
         try:
@@ -1099,9 +1409,6 @@ class TestRunner:
         if self.config.device_id:
             cmd.extend(["-s", self.config.device_id])
         cmd.extend(args)
-
-        #print(f"🔧 执行 adb 命令: {' '.join(cmd)} | timeout={timeout}s | action={action[:50]}")
-
         try:
             proc = subprocess.run(
                 cmd,
@@ -1114,10 +1421,15 @@ class TestRunner:
         except subprocess.TimeoutExpired as exc:
             raise StepTimeoutError(f"@adb 指令执行超时: 超过 {timeout} 秒") from exc
         except subprocess.CalledProcessError as exc:
-            returncode = exc.returncode
-            stdout = (exc.stdout or "").strip()
+            # returncode 与 stdout 一并带上：adb 有一类失败**只写 stdout 不写 stderr**
+            # （典型如 `adb push` 的 "no devices/emulators found"、pm 命令的 Failure），
+            # 只报 stderr 会得到一个空消息，看不出任何线索。
             stderr = (exc.stderr or "").strip()
-            raise RuntimeError(f"@adb 指令失败 ({action}): returncode={returncode} stdout: {stdout} stderr: {stderr}") from exc
+            stdout = (exc.stdout or "").strip()
+            raise RuntimeError(
+                f"@adb 指令失败 ({action}): returncode={exc.returncode}"
+                f" stdout: {stdout} stderr: {stderr}"
+            ) from exc
         except FileNotFoundError as exc:
             raise RuntimeError("adb 未安装或不在 PATH 中") from exc
 
@@ -1313,36 +1625,22 @@ class TestRunner:
             return None
         return getattr(agent_config, "max_steps", None)
 
-    def _run_setup(self, case: TestCase) -> bool:
+    def _run_setup(self, case: TestCase) -> tuple[bool, list[StepResult]]:
         """执行用例级 setup 步骤。
 
         Args:
             case: 要执行 setup 的测试用例。
 
         Returns:
-            True 如果所有 setup 步骤均通过，False 如果任一步骤失败。
+            (True, step_results) 如果所有 setup 步骤均通过，
+            (False, step_results) 如果任一步骤失败。
         """
         step_results: list[StepResult] = []
-
-        if not case.setup:
-            logger.debug("用例 %s 无 setup 步骤", case.id)
-            return True, step_results
-
-        logger.info("执行用例 %s 的 setup 步骤（共 %d 步）", case.id, len(case.setup))
-
-        for idx, step in enumerate(case.setup, 1):
-            logger.debug("执行 setup 步骤 [%d/%d]: %s", idx, len(case.setup), step.action[:40])
-
+        for step in case.setup:
             result = self._execute_step(step, exec_mode=case.exec_mode)
             step_results.append(result)
-
-            if result.status == StepStatus.PASSED:
-                logger.debug("setup 步骤 [%d] 通过: %s", idx, step.action[:40])
-            else:
-                logger.error("setup 步骤 [%d] 失败: %s | 状态: %s | 错误: %s", 
-                            idx, step.action[:40], result.status.value, result.error_message)
+            if result.status != StepStatus.PASSED:
                 return False, step_results
-
         logger.info("用例 %s 的 setup 步骤全部通过", case.id)
         return True, step_results
 
@@ -1448,7 +1746,14 @@ class TestRunner:
             self.screen_record_manager.start(case.id, module=module)
 
         try:
+            # 0. 用例前归位：回桌面 + 清引导弹窗（刷机开机后的教程弹窗会挡住一切操作）。
+            #    setup 首步已是 @adb:home 时只跳过重复的 home，**弹窗清理照做**
+            #    —— home 本身并不会关掉盖在桌面上的引导弹窗。
+            if getattr(self.config, "case_home_reset", True):
+                self._reset_to_home(skip_home=self._setup_starts_with_home(case))
+
             # 1. 执行用例级 setup
+            # 带回 setup 步骤结果：失败时报告里要能看到是哪一步、报了什么错
             setup_passed, setup_results = self._run_setup(case)
             if not setup_passed:
                 return CaseResult(
@@ -1513,7 +1818,8 @@ class TestRunner:
                     self.agent.reset()
 
                     # 重新执行 setup (需求 8.4)
-                    if not self._run_setup(case):
+                    setup_passed, _ = self._run_setup(case)
+                    if not setup_passed:
                         continue
 
                     step_results = []

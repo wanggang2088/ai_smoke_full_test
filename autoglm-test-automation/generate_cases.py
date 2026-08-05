@@ -369,6 +369,9 @@ SYSTEM_PROMPT = """你是 tOS 研发自测冒烟用例生成助手,负责把研�
 【teardown 默认归位】
 16. 每条用例 teardown 默认补一步 "@adb:home"(带引号),保证用例自包含、单独执行也能清场回桌面;
     若有特殊清理(关开关、删文件夹),在 "@adb:home" 之前补对应清理步骤,不要留空 teardown。
+17. setup **不要**写"回到桌面/回桌面"这类起点归位步骤 —— 归位由执行框架自动完成
+    (加载时补、每条用例执行前再清一次弹窗)。setup 只写真正的业务前提(如"确认已授予存储
+    权限""确认最近30天有图片文件");没有业务前提时 setup 直接省略不写。
 """
 
 
@@ -465,6 +468,31 @@ class BatchReport:
         else:
             print()
             print(f"⏱  耗时 {self.duration_seconds:.1f}s(未启用 AI)")
+        self.emit_assertion_lint()
+
+    def emit_assertion_lint(self) -> None:
+        """对产物做断言写法体检（只提示、不阻断生成）。
+
+        为什么放在生成期：过度具体的断言（如「显示网络、显示、电池等设置项列表」）会在
+        功能正常时被判否 —— 线上实测的假失败正是这么来的。生成期改一行的成本，
+        远低于线上排查一次假失败。
+        """
+        if not self.output_path:
+            return
+        try:
+            from autoglm_test import assertion_lint
+        except Exception:  # noqa: BLE001 - lint 不可用不该影响生成结果
+            return
+        report = assertion_lint.lint_yaml_file(self.output_path)
+        if report.checked == 0:
+            return
+        print()
+        if report.ok:
+            print(f"✅ {report.summary()}")
+            return
+        print("⚠️  断言写法体检(建议优化,不影响本次生成):")
+        for line in assertion_lint.format_report(report, limit=10).splitlines():
+            print(f"   {line}")
 
     def emit_json(self, path: str) -> None:
         data = asdict(self)
@@ -1020,10 +1048,10 @@ def _apply_defaults_to_case(case: dict, defaults: Defaults) -> dict:
     case.setdefault("smoke_eligible", True)
     case.setdefault("smoke_approved", False)
     case.setdefault("device", "any")
-    # 项目规则 §6:setup 默认 @adb:home 起点归位(空则补),teardown 默认 @adb:home 清场回桌面,
-    # 保证用例自包含、单独执行也能从干净桌面开始/结束
-    if not case.get("setup"):
-        case["setup"] = [{"action": "@adb:home"}]
+    # 项目规则 §6:teardown 默认 @adb:home 清场回桌面,保证用例自包含。
+    # setup 起点归位**不写进 YAML**:由框架层负责(loader 加载时 setup 为空则自动补
+    # @adb:home,runner 每条用例前另有"回桌面+清弹窗"兜底)。这样用例文件保持干净、
+    # 只描述业务前提,归位是执行器的职责而非用例内容。
     if not case.get("teardown"):
         case["teardown"] = [{"action": "@adb:home"}]
     case.setdefault("status", "active")

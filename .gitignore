@@ -18,10 +18,26 @@ credentials.local.yaml
 !.env.keys.enc
 !**/.env.keys.enc
 
-# ===== 录制 / 执行中间产物（仓库只入最终 cases.yaml）=====
+# ===== 刷机产物与工具（体积极大，绝不能入仓）=====
+# work/ 是**本地运行时工作区**，整体排除，不逐个列子目录：
+#   rom/            team_flash 下载/解包的 ROM，实测 114 GB（单个 super.img 就有 11 GB）
+#   tools/          刷机工具，380 MB
+#   device_update/  刷机器（device_update.exe + SPRD_CmdDloader + img2simg 等），
+#                   实测 397 MB / 165 文件，最大单个 .so 有 80 MB
+# 这些都由各人本地准备（见 README「ROM 工具放 work/」），不随仓库分发。
+# 整体排除的原因：以往只列 rom/tools/log 三个子目录，新放进来的 device_update/
+# 就漏在外面、随时可能被误提交 —— 白名单式排除挡不住以后新增的工具目录。
+work/
+*.img
+*_SPARSE.zip
+
+# ===== 录制 / 执行中间产物 =====
 _record_runs/
 _poc_runs/
 test_results/
+# _run_results 内含录屏 mp4（实测 58 MB），只拦 screenshots/ 拦不住
+_run_results/
+*.mp4
 **/screenshots/
 **/screenshots_marked/
 **/ai_calls.json
@@ -29,6 +45,32 @@ test_results/
 **/fingerprints.json
 **/_run.log
 
-# ===== 例外：始终保留最终用例文件 =====
-!**/smoke_cases/**/cases.yaml
-!**/smoke/cases.yaml
+# ===== 冒烟用例与用例素材不入本仓库 =====
+# 本仓库只放**框架与工具代码**；用例的权威归属是**各模块代码仓库** `smoke/cases.yaml`，
+# 由研发随代码同步维护（见项目规则「产物落盘约定」）。
+# 入库会造成两处用例分叉、无法回答"哪份是准的" —— 用例走模块仓库，不走这里。
+#
+# smoke_cases/  本地调试/录制的用例工作区（含 194/266 条大用例集）
+# module_case/  用例转换的**原始素材与中间产物**：源 Excel、标准化 CSV、
+#               split/ 分批 CSV、_temp_archive/ 一次性转换脚本、batch_convert.log 等
+**/smoke_cases/
+**/module_case/
+# 兜底：任何位置的调试用例与其执行报告
+**/testcase.yaml
+**/*.yaml.report.json
+**/*.csv.report.json
+
+# ===== 并发压测脚本与产物（一次性验证，不随框架分发）=====
+simulate_400_phones.py
+test_api_concurrency.py
+
+# ===== 开发临时脚本（`_` 前缀约定：跑完即弃，不入库）=====
+_dump_nodes.py
+_t.py
+_validate.py
+_health_check_tmp.py
+**/_health_check_tmp.py
+
+# ===== 本地准备的二进制（各人自备，不随仓库分发）=====
+ADBKeyboard.apk
+**/ADBKeyboard.apk

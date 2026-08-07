@@ -25,6 +25,7 @@
 | device | enum | 否 | `any` / `real_device_only`（默认any） |
 | priority | enum | 否 | `P0` / `P1` / `P2` |
 | status | enum | 否 | `active` / `unstable` / `pending_review` |
+| gate_stage | enum | 否 | `shadow` / `enforcing` / `quarantined`（默认shadow）—— 灰度阶段，决定失败时能否拦门禁，详见 §8 |
 | test_type | enum | 否 | `功能测试` / `UI测试` / `接口测试` / `性能测试`（默认`功能测试`） |
 | feature_id | string | 否 | 关联特性ID，如 `HM-FL-001`，用于代码变更→测试触发的追溯 |
 | related_files | list<string> | 否 | 关联的代码文件路径，如 `["handlemode/src/.../HandleModeManager.kt"]` |
@@ -42,6 +43,41 @@
   assertion: "自然语言描述的断言"   # steps中必填；setup/teardown可选
   timeout: 30                      # 可选，覆盖用例级timeout
 ```
+
+### 2.1 setup / teardown 约定：归位由框架负责，不写进用例
+
+**`setup` 里不要写「回到桌面」这类起点归位步骤。** 归位是**执行器的职责**，不是用例内容。
+`setup` 只写真正的业务前提；没有业务前提时直接省略 `setup`：
+
+```yaml
+# 推荐：干净的用例，只描述业务
+steps:
+- action: 从桌面找到并点击"设置"图标
+  assertion: 成功进入系统设置主界面
+teardown:
+- action: "@adb:home"              # 清场回桌面（teardown 仍显式写）
+
+# 有业务前提时才写 setup，且不含归位步骤
+setup:
+- action: 确认已授予存储权限
+- action: 确认最近30天有图片文件
+```
+
+**框架层两道自动归位**（用例文件保持干净，存量用例也自动受益）：
+
+| 层 | 做什么 | 触发条件 |
+|---|---|---|
+| `loader.py::_parse_case` | 加载时 `setup` 为空则自动补一步 `@adb:home`（内存中，**不改文件**） | `setup` 缺失或为 `[]` |
+| `runner.py::_reset_to_home` | 每条用例执行前「回桌面 + 清引导弹窗」 | `RunnerConfig.case_home_reset`（默认开） |
+
+为什么需要两道：`loader` 那层保证「用例自身有归位起点」；`runner` 那层处理
+**前一条用例异常退出**（超时/崩在半途，它的 `teardown` 未必执行到，设备可能停在任意界面），
+以及**刷机后的引导弹窗**。
+
+两层**不会重复按 home**：runner 检测到 setup 首步已是 `@adb:home`（含 loader 补出来的那步）
+就跳过自己那次 home，但**弹窗清理照做** —— 整机刷机 + 跳 OOBE 后 Launcher 仍会弹首次使用
+引导（实测 `How can I move icons in bulk?` + Skip/Next），它盖在桌面上会挡住一切操作，
+而 `@adb:home` **关不掉**，必须靠 `@adb:dismiss_popups`。
 
 ## 3. 完整示例
 
@@ -90,6 +126,7 @@
 | feature_id格式 | 符合 `{模块缩写}-{功能缩写}-{序号}` 格式，如 `HM-FL-001`、`SP-CF-001` |
 | related_files路径 | 必须为代码仓库内的相对路径，不含绝对路径前缀 |
 | test_type枚举 | 仅允许 `功能测试`、`UI测试`、`接口测试`、`性能测试` |
+| gate_stage枚举 | 仅允许 `shadow`、`enforcing`、`quarantined`；非法取值报 `SuiteLoadError`（不静默降级，避免写错拼写导致用例悄悄失去/获得拦门禁能力） |
 
 ## 5. 编写标准
 
@@ -103,7 +140,15 @@
 - ✅ 好：`"从屏幕右侧边缘向左滑动，划出SmartPanel面板"`
 - ❌ 差：`"swipe from (1080, 500) to (0, 500)"`（XPath/坐标）
 
-详见 [用例生成-详细设计.md](用例生成-详细设计.md)
+**assertion 不要过度具体**（否则功能正常也会被判否）：
+- ❌ 差：`"成功进入系统设置主界面，显示网络、显示、电池等设置项列表"`
+  —— 要求三项同时可见，首屏滚动不到「电池」就判失败（线上真实假失败案例）
+- ✅ 好：`"成功进入系统设置主界面"` —— 锚定单个稳定标志
+- 具体规则（并列项≤2、不用「…等」开放列举、不要求完整列表、单条≤40字）由
+  `autoglm_test/assertion_lint.py` 在生成期机器校验，只告警不阻断；
+  存量体检：`py -m autoglm_test.assertion_lint <cases.yaml 或目录>`
+
+详见 [用例生成-详细设计.md](用例生成-详细设计.md) §3.4（可单帧判定）与 §3.5（断言 lint）
 
 ## 6. 代码映射追溯字段说明
 
@@ -265,3 +310,66 @@ HIOS 平台 Style 区有 `HiOS`/`Vision Art` 两种风格；XOS 平台 Style 区
 ```
 
 > 各平台分支**只引用本平台真机实际命中的控件**（XOS 分支不引用 HIOS 的 `HiOS`/`Vision Art`，反之亦然）。
+
+
+---
+
+## 8. 灰度阶段字段说明（gate_stage）
+
+> **可选字段，缺省 `shadow`。** 一句话定义：**这条用例失败时，有多大权力否决代码入库。**
+
+### 8.1 为什么需要它（与既有三个字段的维度区别）
+
+`smoke_eligible` / `smoke_approved` / `status` 管的是**用例内容成熟度**（由人评审）；
+`gate_stage` 管的是**用例运行时可信度**（由跑出来的数据说话）。两者是独立维度：
+
+| 字段 | 回答的问题 | 谁改 | 驱动方式 |
+|------|-----------|------|---------|
+| `smoke_eligible` | 这条用例**适合**进冒烟集吗 | 研发（生成时） | 人工 |
+| `smoke_approved` | 领域研发负责人**批准**它进冒烟集了吗 | 领域研发负责人 | 人工评审 |
+| `status` | 用例**内容**处于什么评审状态 | 研发 | 人工 |
+| **`gate_stage`** | 它**失败时能不能拦住 MR** | 自动升降 + 人工可覆盖 | **数据驱动** |
+
+因此会出现这种**正常状态**：`smoke_approved: true`（内容已评审通过）+ `gate_stage: shadow`
+（尚未用数据证明自己稳定，暂不拦门禁）。**评审通过 ≠ 立刻拥有否决权** —— 这正是灰度要的效果，
+避免新用例一合入就因自身抖动把研发的 MR 拦住。
+
+### 8.2 三态定义
+
+| gate_stage | 是否执行 | 失败是否拦 MR | 是否计入稳定率 | 进入条件 |
+|-----------|---------|--------------|--------------|---------|
+| `shadow` | 是 | **否** | 是 | **默认值**，新用例合入即 shadow |
+| `enforcing` | 是 | **是** | 是 | 连续 10 次**有效样本**、稳定率 ≥98% 自动晋级 |
+| `quarantined` | 是 | **否** | **否** | enforcing 期间稳定率跌破 98% 自动降级；或研发手动隔离 |
+
+### 8.3 稳定率与有效样本的精确定义
+
+```
+稳定率 = 业务通过次数 / (业务通过次数 + 业务失败次数)
+```
+
+分母**不含 platform_failure**（模型卡死 / 设备掉线 / 断言无法判定等执行链路问题）。
+且「连续 10 次」指 **10 次有效样本**（真正取得业务判定的运行），不是 10 次运行。
+
+举例：某用例跑 10 次 —— 8 次业务通过、0 次业务失败、2 次 platform_failure
+→ 稳定率 8/8 = 100%，但有效样本仅 8 < 10，**继续留在 shadow**。
+
+这样设计是为了做到「执行链路不稳时，不敢给用例否决权」；反之若把 platform_failure
+算进分母，模型抖动期会把本来很好的用例误降级进 quarantined。
+
+### 8.4 谁来改这个字段
+
+- **自动**：Jenkins 每日任务聚合 NAS 产物，算出各用例稳定率，把**建议值**写入
+  `case_stats.json` 的 `suggested_stage`（含 `suggest_reason`）。
+- **生效**：仍需研发在 MR 里改模块仓库的 `smoke/cases.yaml` 才真正生效 —— 保住
+  「用例源在模块仓库、由研发随代码同步维护」这条原则不被绕过。
+- **人工覆盖**：`case_stats.json` 中 `gate_stage_source: manual` 的条目不被自动改回。
+
+### 8.5 向后兼容
+
+- 缺省 `gate_stage` 的用例按 `shadow` 处理 —— 即**默认不拦门禁**。
+- **迁移注意**：既有用例（无此字段）在启用灰度后会从"失败即拦"变为"失败不拦"，
+  直到积累够有效样本晋级 `enforcing`。若希望迁移期保持既有强度，可在执行侧把默认值
+  配成 `enforcing`（插件参数 `default_gate_stage`），或给已验证稳定的用例显式写
+  `gate_stage: enforcing`。
+- 未升级的 loader 遇到该键静默忽略，不报错、不影响执行。

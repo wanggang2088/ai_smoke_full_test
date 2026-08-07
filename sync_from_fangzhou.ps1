@@ -1,7 +1,7 @@
 ﻿<#
-  把方舟主库的框架代码与用例文档同步进本分享包（单向：方舟 -> 分享包）。
+  把方舟主库的框架代码与用例文档同步进本仓库（单向：方舟主库 -> 本仓库）。
 
-  用法（在分享包根目录下）：
+  用法（在本仓库根目录下）：
     .\sync_from_fangzhou.ps1              # 预演，只打印将发生的改动，不落盘
     .\sync_from_fangzhou.ps1 -Apply       # 真正执行
     .\sync_from_fangzhou.ps1 -Apply -Force        # 忽略覆盖风险强行同步
@@ -13,25 +13,28 @@
   **中止同步**。robocopy 是单向覆盖且丢东西时不报错，而 GitLab 仓库已有多人提交
   —— 静默丢失他人改动是这套流程最大的风险。真要覆盖时用 -Force 显式表态。
 
-  与 sync_to_gitlab.ps1 的关系（两者串联使用）：
-    方舟主库 --[本脚本]--> 分享包 --[sync_to_gitlab.ps1]--> GitLab 本地仓库
+  链路（2026-08 起简化为两段）：
+    方舟主库 --[本脚本]--> 本仓库（= GitLab 源仓库）--[git push]--> GitLab
+  本目录**自身就是 GitLab 源仓库**（remote: gitlab.transsion.com/gang.wang/aismoke.git），
+  同步完直接在此 git add/commit/push 即可。
+  原先中转到 D:\code\aismoke 的 sync_to_gitlab.ps1 已废弃删除，不要再找它。
 
   === 为什么用 robocopy /E 而不是 /MIR ===
-  /E 只增量覆盖、**不删除**目标独有文件。分享包里有主库不存在的内容必须保住：
+  /E 只增量覆盖、**不删除**目标独有文件。本仓库里有主库不存在的内容必须保住：
     - .env.keys.enc                             加密后的 key 池（按 .gitignore 例外规则入库）
-    - tests\test_runner_secrets_case_ref.py     分享包侧独有的用例引用测试
+    - tests\test_runner_secrets_case_ref.py     本仓库侧独有的用例引用测试
   用 /MIR 会把它们删掉。
 
   === 为什么排除 setup.bat / setup.sh ===
-  这两个文件**按各自目录结构适配过**，路径不同，覆盖会直接搞坏分享包的安装流程：
+  这两个文件**按各自目录结构适配过**，路径不同，覆盖会直接搞坏本仓库的安装流程：
     主库:   ..\..\07-参考\Open-AutoGLM      （Open-AutoGLM 在主库的 07-参考 下）
-    分享包: ..\Open-AutoGLM                （分享包把 Open-AutoGLM 平铺在根目录）
-  分享包侧还多一步 ffmpeg 检查（录屏用）。若主库的安装脚本有实质改动，
-  需要**人工搬运**到分享包版本，不能靠同步。
+    本仓库: ..\Open-AutoGLM                （本仓库把 Open-AutoGLM 平铺在根目录）
+  本仓库侧还多一步 ffmpeg 检查（录屏用）。若主库的安装脚本有实质改动，
+  需要**人工搬运**到本仓库版本，不能靠同步。
 
   === 为什么排除 .secrets 与 .env ===
   主库的 scripts\team_smoke\.secrets\ 下有**真实** credentials.yaml。
-  分享包是要推到 GitLab 的，同步进去等于把凭据泄漏到仓库。
+  本仓库要推到 GitLab，同步进去等于把凭据泄漏到仓库。
   （.gitignore 也拦，但不能只靠最后一道防线。）
 #>
 param(
@@ -79,7 +82,9 @@ $tasks = @(
 
 # 排除目录：构建/缓存产物、执行中间产物、密钥目录（与 .gitignore 一致）
 #
-# 注意 work\rom：刷机 ROM 的下载/解包产物，实测 **114 GB**（单个 super.img 就有 11 GB）。
+# 注意 work：整个目录都排除（不只 rom）。work\rom 是刷机 ROM 的下载/解包产物，
+# 实测 **114 GB**（单个 super.img 就有 11 GB）；work\device_update 是刷机器
+# （device_update.exe + SPRD_CmdDloader + img2simg），实测 397 MB / 165 文件。
 # 它是 team_flash 运行时下载的临时物，不是代码。漏掉这条会让同步跑到天荒地老、
 # 甚至撑爆磁盘。work\tools（380 MB 刷机工具）同理，由各人本地准备。
 # _run_results：单次执行的结果目录，内含录屏 mp4（实测 58 MB / 20 个文件）。
@@ -172,5 +177,7 @@ if (-not $Apply) {
 } else {
     Write-Host "下一步：" -ForegroundColor Yellow
     Write-Host "  1. 检查 setup.bat / setup.sh 是否需要人工搬运主库的改动（本脚本刻意不覆盖）"
-    Write-Host "  2. .\sync_to_gitlab.ps1        # 再推到 GitLab 本地仓库"
+    Write-Host "  2. 本目录就是 GitLab 源仓库，按文件显式提交（勿用 git add -A，工作区有大量运行产物）："
+    Write-Host "       git status"
+    Write-Host "       git add <改动文件>; git commit -m `"...`"; git push"
 }

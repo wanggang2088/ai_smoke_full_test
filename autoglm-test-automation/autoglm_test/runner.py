@@ -16,6 +16,7 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from autoglm_test.assertion import AssertionChecker
+from autoglm_test import cmd_assertion
 from autoglm_test.exceptions import (
     AssertionCheckError,
     DeviceConnectionError,
@@ -577,8 +578,11 @@ class TestRunner:
             #    生效条件：案级幂等(idempotent) 或 步级幂等(step.idempotent) 任一开启，
             #    且该步有 assertion、且配置了 assertion_checker。步级开关用于只给 toggle
             #    开关类步骤开幂等、不波及导航/选择步（避免误判已达成而跳过真实操作）。
+            #    命令断言（@adb:...）不需要 assertion_checker，也能做幂等前置。
             step_idempotent = idempotent or getattr(step, "idempotent", False)
-            if step_idempotent and step.assertion and self.assertion_checker:
+            if step_idempotent and step.assertion and (
+                self.assertion_checker or cmd_assertion.is_cmd_assertion(step.assertion)
+            ):
                 pre_result, pre_shot = self._precheck_idempotent(step)
                 if pre_result is not None:
                     _log_assert(step.action, pre_result, skipped=True)
@@ -674,8 +678,20 @@ class TestRunner:
                 except Exception as exc:
                     logger.warning("执行后截图失败: %s", exc)
 
-            # 5. 断言校验（仅在操作成功且有 assertion 时）
+            # 5.0 命令断言（assertion 以 @adb: 开头）：读一个 adb 值就地比较，
+            #     不看截图、不调大模型。判定不成立记 FAILED（业务失败，可拦门禁），
+            #     而不是像"把 test 塞进 shell"那样退出码非零 → ERROR → 被归平台问题。
             if (
+                step.assertion
+                and status == StepStatus.PASSED
+                and cmd_assertion.is_cmd_assertion(step.assertion)
+            ):
+                assert_result = self._run_cmd_assertion(step)
+                if not assert_result.passed:
+                    status = StepStatus.FAILED
+
+            # 5. 断言校验（仅在操作成功且有 assertion 时）
+            elif (
                 step.assertion
                 and status == StepStatus.PASSED
                 and self.assertion_checker
@@ -889,6 +905,26 @@ class TestRunner:
         Returns:
             (pre_result, screenshot_path)。pre_result 非 None 表示目标态已成立、应跳过。
         """
+        # 命令断言：直接读值判断目标态，不截图、不调模型。
+        # 强制 within=0（单次读）—— 前置检查问的是"现在是否已成立"，不是"等它成立"；
+        # 若照常轮询，每个尚未达成的步骤都要白等一个窗口。
+        if cmd_assertion.is_cmd_assertion(step.assertion):
+            try:
+                result = self._run_cmd_assertion(step, within_override=0.0)
+            except Exception as exc:  # noqa: BLE001 - 前置检查失败按"未达成"处理，照常执行 action
+                logger.info(
+                    "幂等前置命令断言执行失败，按未达成处理、正常执行 action: %s | %s",
+                    exc, step.action[:40],
+                )
+                return None, None
+            if result.passed:
+                logger.info("幂等前置命中（命令断言）：目标态已成立，跳过动作: %s", step.action[:40])
+                result.explanation = (
+                    f"[幂等跳过] 执行前目标态已成立，跳过该动作。{result.explanation or ''}"
+                ).strip()
+                return result, None
+            return None, None
+
         shot_path: str | None = None
         if self.screenshot_manager:
             try:
@@ -1023,7 +1059,9 @@ class TestRunner:
             except Exception as exc:
                 logger.warning("视觉兜底后截图失败: %s", exc)
 
-        # 3) 复检断言
+        # 3) 复检断言（命令断言仍用命令复检，不能改用视觉——判据本来就不是画面）
+        if cmd_assertion.is_cmd_assertion(step.assertion):
+            return self._run_cmd_assertion(step), shots
         latest = (
             self.screenshot_manager.get_latest() if self.screenshot_manager else None
         )
@@ -1402,6 +1440,70 @@ class TestRunner:
         except Exception as exc:
             logger.warning("读取屏幕分辨率失败，回退默认值: %s", exc)
         return 1080, 2400
+
+    def _run_cmd_assertion(
+        self, step: TestStep, *, within_override: float | None = None
+    ) -> AssertResult:
+        """执行命令断言（assertion 以 @adb: 开头）：读 adb 值就地判定，不走大模型。
+
+        Args:
+            step: 当前步骤（用 step.assertion 与 step.timeout）。
+            within_override: 覆盖轮询窗口（秒）。幂等前置检查传 0 表示只读一次。
+
+        Returns:
+            AssertResult（confidence=1.0，属确定性业务判定）。
+
+        Raises:
+            CmdAssertionSyntaxError: 断言写法不合法（正常应在 loader 校验期就拦住）。
+            DeviceConnectionError: 设备掉线/未授权。
+            StepTimeoutError: 单条 adb 命令执行超时。
+        """
+        spec = cmd_assertion.parse(step.assertion or "")
+        if within_override is not None:
+            spec = replace(spec, within=within_override)
+        cmd_timeout = cmd_assertion.clamp_cmd_timeout(step.timeout)
+
+        def _run(adb_args: tuple[str, ...]) -> cmd_assertion.CmdOutput:
+            return self._adb_capture(list(adb_args), cmd_timeout, spec.raw)
+
+        return cmd_assertion.evaluate(spec, _run)
+
+    def _adb_capture(
+        self, args: list[str], timeout: int, action: str
+    ) -> cmd_assertion.CmdOutput:
+        """采集单条 adb 命令的退出码与输出，**非零退出码不抛异常**。
+
+        与 `_adb_run` 的区别（不能合并）：`_adb_run` 用 ``check=True``，把非零退出码当
+        执行失败抛出——那是「执行动作」的正确语义。但「读值判定」时非零退出码常常只是
+        数据：``dumpsys x | grep y`` 找不到就退出 1，这在 empty / not_contains 语义下
+        完全正常。用 `_adb_run` 会把它变成步骤 ERROR → 归 platform_failure，真结论被吃掉。
+
+        只有真正的执行链路问题才抛：设备掉线（DeviceConnectionError，上层按平台问题处理）、
+        命令超时（StepTimeoutError）、adb 不存在。
+        """
+        cmd = ["adb"]
+        if self.config.device_id:
+            cmd.extend(["-s", self.config.device_id])
+        cmd.extend(args)
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout, check=False
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise StepTimeoutError(
+                f"命令断言的 adb 命令执行超时: 超过 {timeout} 秒（{action}）"
+            ) from exc
+        except FileNotFoundError as exc:
+            raise RuntimeError("adb 未安装或不在 PATH 中") from exc
+        stdout = proc.stdout or ""
+        stderr = proc.stderr or ""
+        if cmd_assertion.looks_like_device_lost(stderr):
+            raise DeviceConnectionError(
+                f"命令断言执行时设备不可用: {stderr.strip()[:120]}（{action}）"
+            )
+        return cmd_assertion.CmdOutput(
+            exit_code=proc.returncode, stdout=stdout, stderr=stderr
+        )
 
     def _adb_run(self, args: list[str], timeout: int, action: str) -> str:
         """执行单条 adb 命令(自动补 -s device_id),返回 stdout。"""

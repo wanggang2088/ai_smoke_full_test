@@ -9,6 +9,7 @@ from pathlib import Path
 
 import yaml
 
+from autoglm_test import cmd_assertion
 from autoglm_test.exceptions import CaseValidationError, SuiteLoadError
 from autoglm_test.models import (
     PlatformBranch,
@@ -119,6 +120,14 @@ class TestCaseLoader:
         for i, step in enumerate(all_steps):
             if not step.action or not step.action.strip():
                 errors.append(f"用例 '{case.id}' 的步骤 {i + 1} action 不能为空")
+            # 命令断言（@adb: 开头）写法校验：放在加载期拦住，运行期才发现的代价太高
+            # ——一条断言写错要等整轮冒烟跑到那一步才报 ERROR，且被归成平台问题。
+            if cmd_assertion.is_cmd_assertion(step.assertion):
+                problem = cmd_assertion.check_syntax(step.assertion or "")
+                if problem:
+                    errors.append(
+                        f"用例 '{case.id}' 的步骤 {i + 1} 命令断言写法不合法: {problem}"
+                    )
 
         # 校验至少有一个 step
         if not case.steps:

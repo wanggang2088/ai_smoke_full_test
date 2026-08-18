@@ -20,6 +20,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from autoglm_test import cmd_assertion
+
 # ---- 规则阈值（可按需调，改动请同步 用例生成-详细设计.md）----
 # 并列项个数上限：超过即认为一条断言塞了多个校验点
 MAX_PARALLEL_ITEMS = 2
@@ -126,9 +128,18 @@ def lint_assertion(
     step_index: int = -1,
     field_name: str = "assertion",
 ) -> list[LintIssue]:
-    """检查单条断言，返回发现列表（无问题返回空列表）。"""
+    """检查单条断言，返回发现列表（无问题返回空列表）。
+
+    命令断言（`@adb:` 开头，见 cmd_assertion.py）直接跳过：本模块四条规则全是针对
+    **视觉裁判**的（并列项多/开放列举/需滚动/过长 → 模型判否），命令断言的判据是
+    确定值、不存在假失败，套上来只会产生噪声 —— 一条
+    `@adb:shell dumpsys window | grep mCurrentFocus => contains Launcher` 会被判 too_long，
+    而它恰恰是本模块推荐的改写方向。lint 一旦开始误报，研发就会整体忽略它的输出。
+    """
     raw = str(text or "").strip()
     if not raw:
+        return []
+    if cmd_assertion.is_cmd_assertion(raw):
         return []
 
     issues: list[LintIssue] = []
@@ -222,13 +233,17 @@ def lint_case(case: dict) -> list[LintIssue]:
 
 
 def _count_assertions(cases: list) -> int:
+    """统计**实际被检查**的断言条数（命令断言不在本模块检查范围内，不计入）。"""
     n = 0
     for case in cases or []:
         if not isinstance(case, dict):
             continue
         for key in ("steps", "setup", "teardown"):
             for step in case.get(key) or []:
-                if isinstance(step, dict) and str(step.get("assertion") or "").strip():
+                if not isinstance(step, dict):
+                    continue
+                assertion = str(step.get("assertion") or "").strip()
+                if assertion and not cmd_assertion.is_cmd_assertion(assertion):
                     n += 1
     return n
 

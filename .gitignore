@@ -11,6 +11,10 @@ dist/
 # ===== 环境与密钥（务必不要入仓）=====
 .env
 .env.keys
+# UTP OpenAPI 签名凭证的**本地覆盖**入口（换密钥时临时用）。
+# 插件已内置默认凭证，正常不需要这个文件；放这里是为了万一 UTP 换密钥、
+# 又来不及改代码重发插件时，能在单台机器上先顶住。既是密钥就不入库。
+.env.utp
 .secrets/
 credentials.yaml
 credentials.local.yaml

@@ -26,7 +26,7 @@
 
     assertion: "@adb:shell settings get global bluetooth_on => eq 1"
     assertion: "@adb:getprop sys.boot_completed => eq 1"
-    assertion: "@adb:shell dumpsys battery => range 20..100"
+    assertion: "@adb:shell cmd battery get level => range 20..100"
     assertion: "@adb:shell dumpsys bluetooth_manager => contains STATE_ON"
     assertion: "@adb:shell dumpsys window | grep mCurrentFocus => regex Launcher"
     assertion: "@adb:shell settings get global bluetooth_on => eq 1 within 10"
@@ -51,8 +51,14 @@ matcher         期望参数        判定（对 stdout）
 ``exit0``       —               命令退出码为 0（只关心命令成不成功）
 ==============  ==============  ================================================
 
-数值取法：stdout 整体能转数字就直接用；否则取其中**第一个**数字
-（`  level: 85` → 85）。取不到数字判**不成立**，并把原始 stdout 写进 explanation。
+数值取法（数值类 matcher）：stdout 整体能转数字就直接用；否则从输出里提取数字，
+且**必须恰好只有一个**：0 个 → 判不成立（explanation 带原始 stdout）；1 个 → 用它比较
+（`  level: 95` → 95）；**≥2 个 → 抛错（步骤 ERROR），不猜**。
+
+为什么不"取第一个"：真机实测 `dumpsys battery` 的首个数字是
+`Max charging current: 900000`，不是电量 —— `range 1..100` 会拿 900000 去比，
+判定看着执行了、其实比错了对象。这种"静默比错"正是本模块要消灭的失效模式。
+宁可报错让作者把命令收窄（`cmd battery get level` → `95`），也不要猜。
 
 ``within <秒>``：轮询窗口，缺省 5 秒、间隔 0.5 秒（见 DEFAULT_WITHIN_SECONDS）。
 Android 的 settings/属性常在命令返回后才落值（开关动画、异步广播），单次读易抖。
@@ -121,6 +127,13 @@ _DEVICE_LOST_SIGNS = (
 
 class CmdAssertionSyntaxError(ValueError):
     """命令断言写法不合法（在 loader 校验期与运行期都用它报错）。"""
+
+
+class AmbiguousNumberError(ValueError):
+    """数值类 matcher 遇到多个数字：无法确定用哪个，拒绝猜测。
+
+    只能在运行期发现（取决于真机输出），所以走步骤 ERROR 而不是加载期校验。
+    """
 
 
 @dataclass(frozen=True)
@@ -274,17 +287,26 @@ def _parse_float(expected: str, raw: str) -> float:
         ) from exc
 
 
-def extract_number(text: str) -> float | None:
-    """从命令输出中取数值：整体能转数字就用，否则取第一个数字；取不到返回 None。"""
+def extract_numbers(text: str) -> list[float]:
+    """提取输出中的所有数值：整体能转数字则返回单元素列表，否则按正则全部提取。"""
     s = str(text or "").strip()
     if not s:
-        return None
+        return []
     try:
-        return float(s)
+        return [float(s)]
     except ValueError:
         pass
-    m = _NUMBER_RE.search(s)
-    return float(m.group()) if m else None
+    return [float(m.group()) for m in _NUMBER_RE.finditer(s)]
+
+
+def extract_number(text: str) -> float | None:
+    """取唯一数值：恰好一个时返回它，0 个或多个都返回 None（调用方区分处理）。
+
+    不做"取第一个"的兜底：真机实测 `dumpsys battery` 首个数字是
+    `Max charging current: 900000` 而不是电量，猜第一个会静默比错对象。
+    """
+    numbers = extract_numbers(text)
+    return numbers[0] if len(numbers) == 1 else None
 
 
 def check_syntax(text: str) -> str | None:
@@ -319,7 +341,20 @@ def _match(spec: CmdAssertion, out: CmdOutput) -> tuple[bool, str]:
         return (equal if m == "eq" else not equal), f"实际={text!r}"
 
     # 以下都是数值类
-    value = extract_number(text)
+    numbers = extract_numbers(text)
+    if len(numbers) > 1:
+        # 不猜第几个：猜错会得到一个"看着执行了、其实比错对象"的判定，比报错危险得多。
+        # 抛错 → 步骤 ERROR（归 platform_failure、不拦门禁），并直接给出收窄命令的建议。
+        raise AmbiguousNumberError(
+            f"命令输出里有 {len(numbers)} 个数字（{', '.join(_fmt_num(n) for n in numbers[:5])}"
+            f"{' ...' if len(numbers) > 5 else ''}），无法确定该用哪个，不做猜测。\n"
+            f"    断言: {spec.raw}\n"
+            f"    输出: {_clip(text, 200)!r}\n"
+            f"    修复: 把命令收窄到只输出目标值，例如 "
+            f"`cmd battery get level` 而不是 `dumpsys battery`；"
+            f"或用 grep/awk 取出单个字段。"
+        )
+    value = numbers[0] if numbers else None
     if value is None:
         return False, f"输出中未取到数值，实际={_clip(text)!r}"
     if m == "range":

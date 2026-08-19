@@ -248,8 +248,37 @@ def _check_adb(device_id: str | None = None) -> bool:
     return True
 
 
+# .env 从 .env.example 复制后忘了填真实 KEY 的典型残留值。
+# 这类值**非空**，只判 `if api_key:` 会当成已配置，于是每条断言都去撞 401 → 断言解析失败
+# → 降级放行 → 整轮"跑完了"但一条都没真验到（退出码还是 0，最容易被当成通过）。
+# 本地零成本识别，比等网络回 401 更早、提示也更准。
+_PLACEHOLDER_KEY_MARKERS = (
+    "your-api-key", "your_api_key", "yourapikey", "api-key-here",
+    "placeholder", "changeme", "change-me", "todo", "xxx", "<", ">",
+)
+
+
+def looks_like_placeholder_key(api_key: str) -> bool:
+    """判断 API Key 是否为 .env.example 里的占位符（真实智谱 KEY 为十六进制+`.`，不含这些标记）。"""
+    text = str(api_key or "").strip().lower()
+    if not text:
+        return False
+    return any(mark in text for mark in _PLACEHOLDER_KEY_MARKERS)
+
+
+def resolve_api_key() -> str:
+    """读取 AUTOGLM_API_KEY；占位符一律视为**未配置**并给出可执行的修复提示。"""
+    api_key = os.environ.get("AUTOGLM_API_KEY", "").strip()
+    if api_key and looks_like_placeholder_key(api_key):
+        print(f"❌ AUTOGLM_API_KEY 还是 .env.example 里的占位符（{api_key[:4]}***），未换成真实 KEY")
+        print("   后果：每条自然语言断言都会 401 → 降级放行 → 整轮冒烟一条都没真验到")
+        print("   修复：在 autoglm-test-automation/.env 里把 AUTOGLM_API_KEY 换成真实 KEY")
+        return ""
+    return api_key
+
+
 def _check_model_api(api_key: str, base_url: str, model_name: str) -> bool:
-    """检查模型 API 连通性。失败则阻断。"""
+    """检查模型 API 连通性。返回是否可用（是否因此阻断由调用方决定）。"""
     print("4. 检查模型 API...", end=" ")
     if not api_key:
         print("❌ 未配置 API Key")
@@ -273,10 +302,55 @@ def _check_model_api(api_key: str, base_url: str, model_name: str) -> bool:
         return False
 
 
+# 断言置信度门槛：低于此值视为"没判出来"，不作为业务结论。
+# 与插件侧 failure_classifier.MIN_BUSINESS_CONFIDENCE 保持一致（降级放行固定写 0.0）。
+MIN_BUSINESS_CONFIDENCE = 0.6
+
+
+def count_unverified(result) -> tuple[int, int]:
+    """统计「配了断言但没拿到有效判定」的步骤数与涉及用例数。
+
+    两种都算没验到：
+      1. ``assert_result is None`` —— 断言没被执行（如裁判 client 没建起来）；
+      2. ``confidence < 0.6``     —— 断言解析失败降级放行（固定 0.0），模型并未真正判定。
+
+    为什么必须单独统计：这类步骤**记 PASSED**，退出码也是 0，摘要看起来全绿，
+    但一条都没真验到。插件侧有 failure_classifier 兜这个口径，本地 CLI 原先没有 ——
+    于是"占位符 KEY 跑一整轮"看起来像跑通了。命令断言 confidence 固定 1.0，不会被计入。
+
+    Returns:
+        ``(未有效验证的步骤数, 涉及的用例数)``
+    """
+    steps = 0
+    cases = 0
+    for case_result in getattr(result, "case_results", []) or []:
+        hit = 0
+        for sr in getattr(case_result, "step_results", []) or []:
+            if str(getattr(getattr(sr, "status", ""), "name", "")).upper() == "SKIPPED":
+                continue
+            assertion = str(getattr(getattr(sr, "step", None), "assertion", "") or "").strip()
+            if not assertion:
+                continue
+            ar = getattr(sr, "assert_result", None)
+            if ar is None:
+                hit += 1
+                continue
+            try:
+                confidence = float(getattr(ar, "confidence", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                confidence = 0.0
+            if confidence < MIN_BUSINESS_CONFIDENCE:
+                hit += 1
+        if hit:
+            steps += hit
+            cases += 1
+    return steps, cases
+
+
 def _handle_run(args: argparse.Namespace) -> int:
     """处理 run 子命令。"""
-    # 14.1: 从环境变量读取 API Key
-    api_key = os.environ.get("AUTOGLM_API_KEY", "")
+    # 14.1: 从环境变量读取 API Key（占位符视为未配置）
+    api_key = resolve_api_key()
 
     # 解析过滤参数
     tags_filter = _parse_tags(args.tags)
@@ -297,22 +371,48 @@ def _handle_run(args: argparse.Namespace) -> int:
     base_url = "https://open.bigmodel.cn/api/paas/v4"
     model_name = "autoglm-phone"
 
+    # phone_agent 是否可用，与「模型 API 能不能用」是两件独立的事，必须分开判。
+    # 教训：原先环境检查（含模型 API 预检）整块写在 `try: from phone_agent ...` 里，
+    # Open-AutoGLM 没装 → ImportError → **预检被连带跳过**。于是 .env 里是占位符 KEY 时
+    # 启动阶段一声不响，跑到每条断言才 401 → 降级放行 → 整轮"跑完了"但一条都没真验到。
+    phone_agent_mods: tuple | None = None
     try:
         from phone_agent.agent import AgentConfig, PhoneAgent  # type: ignore[import-not-found]
         from phone_agent.model import ModelConfig  # type: ignore[import-not-found]
 
-        # 环境检查
+        phone_agent_mods = (AgentConfig, PhoneAgent, ModelConfig)
+    except ImportError:
+        print("⚠️  Open-AutoGLM 未安装或 import 失败，PhoneAgent 不可用。")
+        print("   影响：自然语言步骤无法执行；仅 @adb: 直通步骤 + @adb: 命令断言可跑。")
+        # 路径以 setup.bat 为准（主库在本仓库根的 Open-AutoGLM）。
+        # 旧提示写的是 ../../07-参考/Open-AutoGLM/ —— 那个目录已废弃只剩 README，
+        # 照着装会失败；更隐蔽的是**旧 editable 安装指向那里**，目录搬走后
+        # `import phone_agent` 就断了，而这里的 except ImportError 会把它静静吞掉。
+        print("   安装方式: py -m pip install -e ..\\Open-AutoGLM   （或直接跑 setup.bat）")
+        print("   若显示 phone-agent 已安装却仍报此条，多半是 editable 安装指向了旧路径，重装即可。")
+
+    if phone_agent_mods is not None:
         if not _check_adb(args.device_id):
             print("-" * 50)
             print("❌ 环境检查未通过，请修复后重试")
             return 1
 
-        if not _check_model_api(api_key, base_url, model_name):
-            print("-" * 50)
-            print("❌ 模型 API 检查未通过，请修复后重试")
-            return 1
+    # 模型 API 预检：**无条件执行**，不再依赖 phone_agent 是否安装。
+    #   - phone_agent 在：预检不过就中断（沿用既有语义，没有模型自然语言步必败）；
+    #   - phone_agent 缺：只告警不中断 —— 纯 @adb 步骤 + 命令断言的套件本就不需要模型，
+    #     不该因为没配 KEY 就跑不了。
+    api_ready = _check_model_api(api_key, base_url, model_name)
+    if phone_agent_mods is not None and not api_ready:
         print("-" * 50)
+        print("❌ 模型 API 检查未通过，请修复后重试")
+        return 1
+    if not api_ready:
+        print("   ⚠️  模型不可用：自然语言断言会「降级放行」，不构成有效验证。")
+        print("      判据是确定值的断言请改写成 @adb: 命令断言（不需要模型）。")
+    print("-" * 50)
 
+    if phone_agent_mods is not None:
+        AgentConfig, PhoneAgent, ModelConfig = phone_agent_mods
         model_config = ModelConfig(
             base_url=base_url,
             model_name=model_name,
@@ -322,10 +422,6 @@ def _handle_run(args: argparse.Namespace) -> int:
         config.model_config = model_config
         config.agent_config = agent_config
         agent = PhoneAgent(model_config=model_config, agent_config=agent_config)
-
-    except ImportError:
-        print("⚠️  Open-AutoGLM 未安装，PhoneAgent 不可用。仅可用于测试模式。")
-        print("   安装方式: pip install -e ../../07-参考/Open-AutoGLM/")
 
     # 打印运行配置
     print()
@@ -378,10 +474,28 @@ def _handle_run(args: argparse.Namespace) -> int:
     print(f"  套件: {result.suite.name}")
     print(f"  总计: {result.total}  通过: {result.passed}  "
           f"失败: {result.failed}  错误: {result.error}  跳过: {result.skipped}")
+    unverified_steps, unverified_cases = count_unverified(result)
+    if unverified_steps:
+        print(f"  未有效验证: {unverified_steps} 个步骤（{unverified_cases} 条用例）")
     print(f"  耗时: {result.duration:.1f}s")
     print(f"  报告: {args.output}/report.html")
     print(f"  数据: {args.output}/report.json")
     print("=" * 50)
+
+    # 「跑完了但没验到」必须显式说出来。这类步骤记 PASSED、退出码也是 0，
+    # 摘要看着全绿 —— 不告警就会被当成通过（线上踩过：裁判 429/401 全程降级放行）。
+    # 退出码保持不变：按既有约定这属于平台问题，不拦门禁，但不能藏起来。
+    if unverified_steps:
+        print()
+        print("⚠️  " + "-" * 46)
+        print(f"⚠️  有 {unverified_steps} 个步骤配了断言但**未取得有效判定**")
+        print("⚠️  （断言解析失败降级放行 / 断言未执行 / 步骤 ERROR 提前中断）。")
+        print("⚠️  这些步骤不构成对功能的验证；其中被记为「通过」的最危险 ——")
+        print("⚠️  摘要看着是绿的，实际一条都没验到，不能当作冒烟通过。")
+        print("⚠️  常见原因: 裁判模型不可用（KEY 是占位符 / 401 / 429 / 连接失败）。")
+        print("⚠️  排查: 看 report.html 里该步断言的 explanation；判据是确定值的断言")
+        print("⚠️        改写成 @adb: 命令断言即可完全不依赖模型。")
+        print("⚠️  " + "-" * 46)
 
     return 0 if result.failed == 0 and result.error == 0 else 1
 

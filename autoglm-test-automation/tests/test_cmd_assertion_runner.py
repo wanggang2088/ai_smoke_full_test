@@ -102,16 +102,31 @@ class TestVerdictMapping:
         assert "实际='2'" in result.assert_result.explanation
 
     def test_范围断言(self, runner, monkeypatch):
-        _stub_adb(monkeypatch, [_Proc(0, "  level: 85\n  scale: 100\n")])
-        ok = runner._execute_step(_step("@adb:shell dumpsys battery => range 20..100"))
+        _stub_adb(monkeypatch, [_Proc(0, "95\n")])
+        ok = runner._execute_step(
+            _step("@adb:shell cmd battery get level => range 20..100")
+        )
         assert ok.status == StepStatus.PASSED
 
         _stub_adb(monkeypatch, [_Proc(0, "  level: 7\n")])
         bad = runner._execute_step(
-            _step("@adb:shell dumpsys battery => range 20..100 within 0")
+            _step("@adb:shell cmd battery get level => range 20..100 within 0")
         )
         assert bad.status == StepStatus.FAILED
         assert "实际=7" in bad.assert_result.explanation
+
+    def test_多数字输出记error而不是判错(self, runner, monkeypatch):
+        """真机 dumpsys battery 首个数字是 Max charging current，猜它会静默比错对象。
+
+        记 ERROR（归平台问题、不拦门禁）而不是给出一个错的 PASS/FAIL。
+        """
+        _stub_adb(monkeypatch, [_Proc(0, "  Max charging current: 900000\n  level: 95\n")])
+        result = runner._execute_step(
+            _step("@adb:shell dumpsys battery => range 1..100 within 0")
+        )
+        assert result.status == StepStatus.ERROR
+        assert "无法确定该用哪个" in (result.error_message or "")
+        assert "cmd battery get level" in (result.error_message or "")
 
 
 class TestNoModelNoScreenshot:

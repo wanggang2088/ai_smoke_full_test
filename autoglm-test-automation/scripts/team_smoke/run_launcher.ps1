@@ -37,7 +37,7 @@ param(
     [string]$DeviceId = "16306705AR100136",
 
     # 套件 YAML 路径（相对包根）
-    [string]$SuitePath = "scripts\team_smoke\smoke_cases\launcher\casesmp.yaml",
+    [string]$SuitePath = "scripts\team_smoke\smoke_cases\launcher\casesmp_1.yaml",
 
     # 输出目录（相对包根）
     [string]$Output = "scripts\team_smoke\smoke_cases\launcher\_run_results",

@@ -101,15 +101,31 @@ def test_check_syntax_返回描述而不抛():
         ("85", 85.0),
         ("  85  ", 85.0),
         ("level: 85", 85.0),
-        ("  level: 85\n  scale: 100", 85.0),   # 取第一个数字
         ("-3", -3.0),
         ("1.5", 1.5),
         ("", None),
         ("null", None),
+        # 多个数字 → None（不猜第一个）。真机实测 dumpsys battery 首个数字是
+        # Max charging current: 900000 而不是电量，猜第一个会静默比错对象。
+        ("  level: 85\n  scale: 100", None),
+        ("Max charging current: 900000\n  level: 95", None),
     ],
 )
-def test_extract_number(text, expected):
+def test_extract_number_只认唯一数值(text, expected):
     assert ca.extract_number(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("85", [85.0]),
+        ("  level: 85\n  scale: 100", [85.0, 100.0]),
+        ("", []),
+        ("null", []),
+    ],
+)
+def test_extract_numbers(text, expected):
+    assert ca.extract_numbers(text) == expected
 
 
 # ---------------------------------------------------------------- 判定
@@ -202,11 +218,32 @@ def test_range_含端点():
         assert not result.passed, value
 
 
-def test_range_从混杂输出里取数值并回显():
-    result, _ = _evaluate("@adb:shell dumpsys battery => range 20..100 within 0",
-                          [CmdOutput(0, "  level: 7\n  scale: 100\n")])
+def test_range_从带标签的单值输出取数并回显():
+    result, _ = _evaluate("@adb:shell cmd battery get level => range 20..100 within 0",
+                          [CmdOutput(0, "  level: 7\n")])
     assert not result.passed
     assert "实际=7" in result.explanation
+
+
+def test_range_多个数字时抛错而不是猜第一个():
+    """真机实测：dumpsys battery 首个数字是 Max charging current: 900000，不是电量。
+
+    猜第一个 → range 1..100 拿 900000 去比，判定看着执行了其实比错了对象。
+    这种静默比错比报错危险得多，所以抛错（步骤 ERROR）并给出收窄命令的建议。
+    """
+    real_output = (
+        "Current Battery Service state:\n"
+        "  AC powered: false\n"
+        "  Max charging current: 900000\n"
+        "  level: 95\n"
+    )
+    with pytest.raises(ca.AmbiguousNumberError) as exc:
+        _evaluate("@adb:shell dumpsys battery => range 1..100 within 0",
+                  [CmdOutput(0, real_output)])
+    msg = str(exc.value)
+    assert "无法确定该用哪个" in msg
+    assert "cmd battery get level" in msg       # 必须给出可直接照做的修复
+    assert "900000" in msg
 
 
 def test_range_取不到数值判不成立且回显原文():

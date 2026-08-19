@@ -141,7 +141,7 @@ if (-not $SkipCheck) {
                 exit 1
             }
         } else {
-            Write-Host "`n覆盖风险检测通过。`n" -ForegroundColor Green
+            Write-Host "`n覆盖风险检测通过。OK`n" -ForegroundColor Green
         }
     }
 }

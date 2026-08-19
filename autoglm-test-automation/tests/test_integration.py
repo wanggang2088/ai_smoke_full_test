@@ -88,12 +88,26 @@ def _build_runner(
     mc = model_client or _mock_model_client(passed=True)
     checker = AssertionChecker(model_client=mc)
     mgr = _mock_screenshot_manager()
-    return TestRunner(
+    runner = TestRunner(
         config=config,
         agent=ag,
         assertion_checker=checker,
         screenshot_manager=mgr,
     )
+
+    # 把 adb 也挡掉，让这组集成测试真正与设备无关。
+    #
+    # 为什么必须挡：agent / model / screenshot 都 mock 了，看起来已经是纯内存流程，
+    # 但套件级 setup 里的 `@adb:home` 走 _run_adb_shortcut → _adb_run，**绕过 mock 的
+    # agent 直接打真 adb**。本机没插手机（或手机 offline）时套件 setup 失败 →
+    # 按需求 4.2 把所有用例标 SKIPPED → `assert result.skipped == 0` 必然失败。
+    # 实测就是这样：手机 online 时这组测试绿，掉成 offline 就红，与被测代码无关。
+    #
+    # 这组测试要验的是「加载 → 过滤 → 执行 → 断言 → 报告」的串接，不是 adb，
+    # 所以直接把 _adb_run 与弹窗清理短路掉，不引入设备依赖。
+    runner._adb_run = lambda args, timeout, action: ""       # type: ignore[method-assign]
+    runner._dismiss_popups = lambda timeout, action: 0       # type: ignore[method-assign]
+    return runner
 
 
 # ---------------------------------------------------------------------------
@@ -201,17 +215,33 @@ class TestFilteredFlow:
     """带标签/优先级过滤的集成测试。"""
 
     def test_filter_by_tags(self, tmp_path):
-        """按标签过滤: 仅执行包含匹配标签的用例。"""
-        runner = _build_runner(
-            output_dir=str(tmp_path),
-            tags_filter=["核心流程"],
-        )
+        """按标签过滤: 仅执行包含匹配标签的用例。
+
+        标签**从套件里推导**，不写死。原先硬编码 `核心流程`，而 example_suite.yaml
+        的标签后来改成了 设置/语言切换/基础功能/电话… —— 过滤结果为空、
+        `assert result.total >= 1` 每次都失败，且失败信息看不出真因是"套件里没这个标签"。
+        改成挑一个「存在但不覆盖全部用例」的标签：既验证筛出了东西、也验证筛掉了东西，
+        以后套件内容再改也不会漂。
+        """
+        from collections import Counter
+
+        from autoglm_test.loader import TestCaseLoader
+
+        suite = TestCaseLoader().load_suite(EXAMPLE_SUITE_PATH)
+        total_cases = len(suite.cases)
+        counts = Counter(tag for case in suite.cases for tag in case.tags)
+        partial = sorted(t for t, n in counts.items() if 0 < n < total_cases)
+        assert partial, "example_suite.yaml 里没有「只有部分用例带」的标签，无法验证过滤"
+        tag = partial[0]                    # 排序取首个，保证可复现
+        expected = counts[tag]
+
+        runner = _build_runner(output_dir=str(tmp_path), tags_filter=[tag])
         result = runner.run_suite(EXAMPLE_SUITE_PATH)
 
-        # 所有返回的用例都应包含 "核心流程" 标签
-        assert result.total >= 1
+        assert result.total == expected     # 筛出的条数与套件里实际数量一致
+        assert result.total < total_cases   # 确实筛掉了东西，不是全量放过
         for cr in result.case_results:
-            assert "核心流程" in cr.case.tags
+            assert tag in cr.case.tags
 
     def test_filter_by_priority(self, tmp_path):
         """按优先级过滤: 仅执行 P0 用例。"""

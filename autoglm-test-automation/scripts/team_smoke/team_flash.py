@@ -1129,6 +1129,60 @@ def find_root_zip(open_dir: Path, model: str, platform: str = "mtk") -> Path | N
     return None
 
 
+def find_device_update_exe(work_dir: Path) -> Path | None:
+    """在 work_dir 里找刷机器可执行文件；找不到返回 None。
+
+    查找范围（按顺序，先命中先用）：
+      1. ``work_dir`` 根下（早期物料是把 exe 直接丢在 work/ 里）
+      2. ``work_dir/device_update/``（当前物料形态：exe 带 configs/ 与 tools/ 同级）
+      3. ``work_dir`` 下其它一级子目录（按名字排序，保证多份时行为可复现）
+
+    只认后缀 ``.exe`` 且文件名同时含 device 与 update（大小写不敏感），
+    所以 ``device_update``（同目录下那个无后缀的 Linux 版）不会被误选。
+
+    为什么要下探一级：物料实际是 ``work/device_update/device_update.exe`` —— 刷机器
+    自带 configs/ 与 tools/，解压出来天然是一个目录。原先只 iterdir 根目录，
+    于是"文件明明放了却报不存在"。**不做全量 rglob**：work/ 下有上百 GB 的 ROM，
+    递归遍历既慢又可能撞上 ROM 包里同名的 exe。
+    """
+    if not work_dir.exists():
+        return None
+
+    def _pick(directory: Path) -> Path | None:
+        try:
+            candidates = sorted(directory.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return None
+        for f in candidates:
+            name = f.name.lower()
+            if f.is_file() and f.suffix.lower() == ".exe" and "device" in name and "update" in name:
+                return f
+        return None
+
+    hit = _pick(work_dir)
+    if hit is not None:
+        return hit
+
+    preferred = work_dir / "device_update"
+    if preferred.is_dir():
+        hit = _pick(preferred)
+        if hit is not None:
+            return hit
+
+    try:
+        subdirs = sorted(
+            (d for d in work_dir.iterdir() if d.is_dir() and d != preferred),
+            key=lambda p: p.name.lower(),
+        )
+    except OSError:
+        return None
+    for d in subdirs:
+        hit = _pick(d)
+        if hit is not None:
+            return hit
+    return None
+
+
 def _build_flash_cmd(
     exe_path: Path, rom_path: Path, serial: str, platform: str,
     root_path: Path | None = None,
@@ -1200,15 +1254,16 @@ async def run_device_update(
     # 统一超时 2400s（40 分钟）：涵盖下载版本 + 解压 + 刷机全流程
     flash_timeout = 2400
 
-    # 大小写不敏感查找 DeviceUpdate.exe / device_update.exe
-    exe_path: Path | None = None
-    if work_dir.exists():
-        for f in work_dir.iterdir():
-            if f.is_file() and f.suffix.lower() == ".exe" and "device" in f.name.lower() and "update" in f.name.lower():
-                exe_path = f
-                break
+    # 查找刷机器（含 work/device_update/ 这类一级子目录），与启动前检查用同一个函数，
+    # 免得两处查找逻辑各自漂移：预检说"找到了"、真刷时却说"不存在"。
+    exe_path = find_device_update_exe(work_dir)
     if exe_path is None:
         exe_path = work_dir / "device_update.exe"  # fallback (will fail with clear error)
+
+    # ROM/root 路径转绝对：下面要把 cwd 切到 exe 所在目录，相对路径会失效。
+    rom_path = rom_path.resolve() if not rom_path.is_absolute() else rom_path
+    if root_path is not None and not root_path.is_absolute():
+        root_path = root_path.resolve()
 
     cmd = _build_flash_cmd(exe_path, rom_path, serial, platform, root_path)
     logger.info(
@@ -1226,6 +1281,9 @@ async def run_device_update(
             capture_output=True,
             text=False,  # 二进制模式，手动解码避免编码异常
             timeout=flash_timeout,
+            # 从 exe 自己的目录起跑：刷机器同级带 configs/ 与 tools/，多半按相对路径找它们，
+            # 在别处起跑会报"配置缺失"这类与刷机无关的错。ROM 路径上面已转绝对，不受影响。
+            cwd=str(exe_path.parent),
         )
     except sp.TimeoutExpired:
         duration = time.time() - t0

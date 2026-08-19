@@ -29,13 +29,13 @@ import yaml
 try:
     from .config import load_config
     from .models import DeviceConfig, FlashResult, SmokeConfig, SmokeResult, TestResult
-    from .team_flash import flash_all
+    from .team_flash import find_device_update_exe, flash_all
 except ImportError:
     # 直接运行时，将脚本所在目录加入 sys.path
     sys.path.insert(0, str(Path(__file__).parent))
     from config import load_config
     from models import DeviceConfig, FlashResult, SmokeConfig, SmokeResult, TestResult
-    from team_flash import flash_all
+    from team_flash import find_device_update_exe, flash_all
 
 logger = logging.getLogger(__name__)
 
@@ -1204,19 +1204,19 @@ def main() -> None:
     # 启动前检查
     errors: list[str] = []
 
-    # 检查 DeviceUpdate.exe / device_update.exe（大小写不敏感，支持下划线变体）
-    device_update_exe = None
-    if config.work_dir.exists():
-        for f in config.work_dir.iterdir():
-            if f.is_file() and f.suffix.lower() == ".exe" and "device" in f.name.lower() and "update" in f.name.lower():
-                device_update_exe = f
-                break
+    # 检查刷机器（大小写不敏感 + 支持下划线变体 + 下探一级子目录）。
+    # 与 team_flash.run_device_update 共用 find_device_update_exe，避免两处逻辑漂移。
+    device_update_exe = find_device_update_exe(config.work_dir)
 
     if device_update_exe is None:
         errors.append(
-            f"DeviceUpdate.exe 不存在: {config.work_dir}\n"
-            f"   请将 DeviceUpdate.exe（或 device_update.exe）复制到 {config.work_dir}/ 目录下"
+            f"未找到刷机器可执行文件（DeviceUpdate.exe / device_update.exe）\n"
+            f"   已查找: {config.work_dir}\\ 及其一级子目录（含 {config.work_dir}\\device_update\\）\n"
+            f"   请把刷机器放到 {config.work_dir}\\device_update\\ 下"
+            f"（解压出来那个带 configs/ 与 tools/ 的目录整体放进去即可）"
         )
+    else:
+        logger.info("刷机器: %s", device_update_exe)
 
     # 检查冒烟用例
     suite_path = Path(config.suite_path)

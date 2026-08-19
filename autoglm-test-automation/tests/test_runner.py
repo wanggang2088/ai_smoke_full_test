@@ -625,39 +625,53 @@ class TestSetupFailure:
         result = runner.run_case(case)
 
         assert result.status == CaseStatus.ERROR
-        assert len(result.step_results) == 0  # 步骤未执行
+        # 失败的 setup 步骤本身要进 step_results，否则报告里只有一个 ERROR、
+        # 看不出是哪一步 setup 挂的（这正是 _run_setup 改成返回 step_results 的原因）。
+        assert len(result.step_results) == 1
+        assert result.step_results[0].step.action == "setup_step"
+        assert result.step_results[0].status == StepStatus.ERROR
+        # 主步骤不该被执行
+        assert all(sr.step.action != "main_step" for sr in result.step_results)
 
+    # 下面三条：_run_setup 返回 (是否全通过, step_results) 二元组，不是裸 bool。
+    # 早前它只返回 bool，后来为了让失败的 setup 步骤能进报告改成了二元组（见其 docstring），
+    # 这几条断言没跟着改 —— `(False, [...]) is False` 恒为假，于是每次跑都红。
     def test_setup_returns_false_on_step_failure(self):
-        """_run_setup 中步骤失败时应返回 False。"""
+        """_run_setup 中步骤失败时应返回 False + 该步结果。"""
         agent = _make_agent(side_effect=RuntimeError("fail"))
         runner = _make_runner(agent=agent, max_retries=0)
         case = _make_case(
             setup=[TestStep(action="bad_setup", screenshot_after=False)],
         )
 
-        ok = runner._run_setup(case)
+        ok, step_results = runner._run_setup(case)
 
         assert ok is False
+        assert len(step_results) == 1
+        assert step_results[0].status == StepStatus.ERROR
 
     def test_setup_returns_true_on_success(self):
-        """_run_setup 所有步骤成功时应返回 True。"""
+        """_run_setup 所有步骤成功时应返回 True + 各步结果。"""
         runner = _make_runner(max_retries=0)
         case = _make_case(
             setup=[TestStep(action="good_setup", screenshot_after=False)],
         )
 
-        ok = runner._run_setup(case)
+        ok, step_results = runner._run_setup(case)
 
         assert ok is True
+        assert len(step_results) == 1
+        assert step_results[0].status == StepStatus.PASSED
 
     def test_empty_setup_returns_true(self):
-        """无 setup 步骤时应返回 True。"""
+        """无 setup 步骤时应返回 True + 空列表。"""
         runner = _make_runner(max_retries=0)
         case = _make_case(setup=[])
 
-        ok = runner._run_setup(case)
+        ok, step_results = runner._run_setup(case)
 
         assert ok is True
+        assert step_results == []
 
 
 # ---------------------------------------------------------------------------

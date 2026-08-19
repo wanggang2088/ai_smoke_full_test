@@ -98,12 +98,31 @@ class TestLoadConfigSuccess:
         assert cfg.devices[1].case_filter is None
 
     def test_real_yaml_file(self):
-        """测试加载真实的 team_smoke.yaml"""
+        """真实 team_smoke.yaml 能被解析（只验结构，不验具体内容）。
+
+        原先断言 ``cfg.team == "系统应用一组"`` 且 ``len(cfg.devices) == 5``。
+        但 team_smoke.yaml 是**每台机器的运行时配置**：设备清单由 `--init` 按本机实际
+        插的手机重写，人也会手改。于是这条断言在任何一台设备数不是 5 的机器上必然失败
+        （实测本机 2 台）—— 一个每次都红的测试不会有人再看，只会训练大家忽略红色。
+
+        有价值的部分是「已提交的这份配置不会与 load_config 的 schema 脱节」，
+        所以保留解析 + 结构校验，去掉与本机数据强绑的断言。
+        """
         real_path = Path(__file__).parent / "team_smoke.yaml"
-        if real_path.exists():
-            cfg = load_config(real_path)
-            assert cfg.team == "系统应用一组"
-            assert len(cfg.devices) == 5
+        if not real_path.exists():
+            pytest.skip("team_smoke.yaml 不存在（该文件属本机运行时配置，可能未生成）")
+
+        cfg = load_config(real_path)
+
+        assert isinstance(cfg.team, str) and cfg.team.strip()
+        assert isinstance(cfg.work_dir, Path)
+        assert cfg.track
+        assert cfg.suite_path
+        # 设备台数随机器变，只要求至少有一台且字段完整
+        assert len(cfg.devices) >= 1
+        for dev in cfg.devices:
+            assert dev.serial.strip()
+            assert dev.platform in ("mtk", "qualcomm", "spreadtrum")
 
 
 class TestLoadConfigDefaults:

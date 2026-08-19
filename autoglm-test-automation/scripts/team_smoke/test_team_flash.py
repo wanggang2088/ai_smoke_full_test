@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import AsyncMock, patch
+# MagicMock 在文件中段（TestRunDeviceUpdate 前）还有一次 import，那次靠"函数体晚于模块加载
+# 执行"侥幸生效。这里在顶部显式导入，免得那行被当成重复 import 清理掉之后 NameError。
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -270,94 +272,90 @@ class TestStripBrandPrefix:
 # ============================================================
 
 
+def _sp_result(returncode: int = 0, stdout: str = "", stderr: str = ""):
+    """构造 subprocess.run 的返回替身。
+
+    注意是 **str 而非 bytes**：adb_getprop 用 ``sp.run(..., text=True)``，
+    stdout/stderr 已是解码后的字符串。早前这里给的是 bytes，
+    `.strip()` 出来是 bytes，断言自然对不上。
+    """
+    m = MagicMock()
+    m.returncode = returncode
+    m.stdout = stdout
+    m.stderr = stderr
+    return m
+
+
 class TestAdbGetprop:
-    """adb_getprop 异步函数测试"""
+    """adb_getprop 测试。
+
+    ⚠️ patch 目标必须是 ``subprocess.run``，不是 ``asyncio.create_subprocess_shell``。
+    实现早已从 asyncio 子进程改成同步 ``sp.run``（原因见 adb_getprop 的 docstring：
+    规避 Windows asyncio pipe 超时），但这里的 patch 目标当时没跟着改 —— mock 失效后
+    测试**打到了真 adb**，于是本机没插 ABC123 这台设备就必然失败，5 个用例里挂 4 个。
+
+    更隐蔽的是 test_nonzero_rc 那条：真 adb 找不到设备也返回非零，于是它
+    "碰巧通过"，看起来这组测试只是部分坏了。mock 一旦失效，通过与失败都不可信。
+    """
 
     @pytest.mark.asyncio
     async def test_success_returns_stripped_value(self):
         """命令成功时返回去除空白的属性值"""
-        mock_proc = AsyncMock()
-        mock_proc.communicate = AsyncMock(
-            return_value=(b"CN6_H581\n", b"")
-        )
-        mock_proc.returncode = 0
-
-        with patch(
-            "asyncio.create_subprocess_shell",
-            new_callable=AsyncMock,
-            return_value=mock_proc,
-        ):
+        with patch("subprocess.run", return_value=_sp_result(0, "CN6_H581\n")):
             result = await adb_getprop("ABC123", "ro.product.model")
             assert result == "CN6_H581"
 
     @pytest.mark.asyncio
     async def test_nonzero_rc_raises_runtime_error(self):
         """命令返回非零退出码时抛出 RuntimeError"""
-        mock_proc = AsyncMock()
-        mock_proc.communicate = AsyncMock(
-            return_value=(b"", b"error: device not found\n")
-        )
-        mock_proc.returncode = 1
-
-        with patch(
-            "asyncio.create_subprocess_shell",
-            new_callable=AsyncMock,
-            return_value=mock_proc,
-        ):
+        with patch("subprocess.run",
+                   return_value=_sp_result(1, "", "error: device not found\n")):
             with pytest.raises(RuntimeError, match="非零退出码"):
                 await adb_getprop("ABC123", "ro.product.model")
 
     @pytest.mark.asyncio
     async def test_empty_value_raises_runtime_error(self):
         """命令成功但返回空值时抛出 RuntimeError"""
-        mock_proc = AsyncMock()
-        mock_proc.communicate = AsyncMock(
-            return_value=(b"\n", b"")
-        )
-        mock_proc.returncode = 0
-
-        with patch(
-            "asyncio.create_subprocess_shell",
-            new_callable=AsyncMock,
-            return_value=mock_proc,
-        ):
+        with patch("subprocess.run", return_value=_sp_result(0, "\n")):
             with pytest.raises(RuntimeError, match="返回空值"):
                 await adb_getprop("ABC123", "ro.product.model")
 
     @pytest.mark.asyncio
     async def test_timeout_raises_runtime_error(self):
         """命令超时时抛出 RuntimeError"""
-        mock_proc = AsyncMock()
-        mock_proc.communicate = AsyncMock(
-            side_effect=asyncio.TimeoutError()
-        )
-        mock_proc.kill = AsyncMock()
+        import subprocess as sp
 
-        with patch(
-            "asyncio.create_subprocess_shell",
-            new_callable=AsyncMock,
-            return_value=mock_proc,
-        ):
-            with patch("asyncio.wait_for", side_effect=asyncio.TimeoutError()):
-                with pytest.raises(RuntimeError, match="超时"):
-                    await adb_getprop("ABC123", "ro.product.model")
+        with patch("subprocess.run", side_effect=sp.TimeoutExpired("adb", 30)):
+            with pytest.raises(RuntimeError, match="超时"):
+                await adb_getprop("ABC123", "ro.product.model")
+
+    @pytest.mark.asyncio
+    async def test_oserror_raises_runtime_error(self):
+        """adb 不在 PATH（OSError）时抛 RuntimeError，而不是把原始异常抛给上层"""
+        with patch("subprocess.run", side_effect=OSError("adb not found")):
+            with pytest.raises(RuntimeError, match="执行失败"):
+                await adb_getprop("ABC123", "ro.product.model")
 
     @pytest.mark.asyncio
     async def test_value_with_brand_prefix(self):
         """返回值包含品牌前缀时原样返回（不在此函数剥离）"""
-        mock_proc = AsyncMock()
-        mock_proc.communicate = AsyncMock(
-            return_value=(b"TECNO CN6_H581\r\n", b"")
-        )
-        mock_proc.returncode = 0
-
-        with patch(
-            "asyncio.create_subprocess_shell",
-            new_callable=AsyncMock,
-            return_value=mock_proc,
-        ):
+        with patch("subprocess.run", return_value=_sp_result(0, "TECNO CN6_H581\r\n")):
             result = await adb_getprop("ABC123", "ro.product.model")
             assert result == "TECNO CN6_H581"
+
+    @pytest.mark.asyncio
+    async def test_不会真的调用adb(self):
+        """守住"mock 生效"这件事本身：命令必须是 adb -s <serial> shell getprop <prop>。
+
+        这条是这次坏掉的根因守卫 —— 只要 patch 目标再次与实现脱节，
+        mock 就不会被调用，这里立刻报错，而不是等到某台机器上"莫名失败"。
+        """
+        with patch("subprocess.run", return_value=_sp_result(0, "37\n")) as m:
+            await adb_getprop("SERIAL9", "ro.build.version.sdk")
+        assert m.call_count == 1
+        assert m.call_args.args[0] == [
+            "adb", "-s", "SERIAL9", "shell", "getprop", "ro.build.version.sdk"
+        ]
 
 
 # ============================================================

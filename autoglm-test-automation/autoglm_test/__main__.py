@@ -16,7 +16,11 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from autoglm_test.models import Priority, RunnerConfig
-from autoglm_test.runner import TestRunner
+from autoglm_test.runner import (
+    TestRunner,
+    noninteractive_confirmation,
+    noninteractive_takeover,
+)
 
 
 def _ensure_utf8_output() -> None:
@@ -200,7 +204,14 @@ def _check_adb(device_id: str | None = None) -> bool:
         print("   请安装 Android Platform Tools 并添加到 PATH")
         return False
     try:
-        r = subprocess.run(["adb", "version"], capture_output=True, text=True, timeout=10)
+        r = subprocess.run(
+            ["adb", "version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
         version = r.stdout.strip().split("\n")[0] if r.returncode == 0 else "unknown"
         print(f"✅ {version}")
     except Exception:
@@ -210,7 +221,14 @@ def _check_adb(device_id: str | None = None) -> bool:
     # 2. 检查设备连接
     print("2. 检查设备连接...", end=" ")
     try:
-        r = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=10)
+        r = subprocess.run(
+            ["adb", "devices"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
         lines = [l for l in r.stdout.strip().split("\n")[1:] if l.strip() and "device" in l]
         if not lines:
             print("❌ 未检测到设备")
@@ -232,7 +250,14 @@ def _check_adb(device_id: str | None = None) -> bool:
         if device_id:
             adb_cmd.extend(["-s", device_id])
         adb_cmd.extend(["shell", "ime", "list", "-s"])
-        r = subprocess.run(adb_cmd, capture_output=True, text=True, timeout=10)
+        r = subprocess.run(
+            adb_cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
         if "com.android.adbkeyboard/.AdbIME" in r.stdout:
             print("✅ 已安装")
         else:
@@ -421,7 +446,17 @@ def _handle_run(args: argparse.Namespace) -> int:
         agent_config = AgentConfig(max_steps=100, verbose=True, device_id=args.device_id)
         config.model_config = model_config
         config.agent_config = agent_config
-        agent = PhoneAgent(model_config=model_config, agent_config=agent_config)
+        # 非交互回调：自动化执行**绝不能**停下来等人按键。
+        # phone_agent 的默认实现是 input() 阻塞（handler.py::_default_takeover /
+        # _default_confirmation），无人值守跑会把设备挂住到天亮。
+        # 实测：设备未登录 Infinix ID 时模型发 Take_over 动作，
+        # 日志出现 "Press Enter after completing manual operation..." 并卡死。
+        agent = PhoneAgent(
+            model_config=model_config,
+            agent_config=agent_config,
+            confirmation_callback=noninteractive_confirmation,
+            takeover_callback=noninteractive_takeover,
+        )
 
     # 打印运行配置
     print()

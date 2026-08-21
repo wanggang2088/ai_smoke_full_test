@@ -1591,6 +1591,149 @@ def test_case_timeout_not_triggered_when_within_budget(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+class TestAgentUnavailable:
+    """未安装 Open-AutoGLM（agent=None）时不应崩在空指针上。
+
+    背景：__main__ 在 Open-AutoGLM import 失败时以 agent=None 构造 runner，
+    此时只有 @adb: 直通步骤可跑。历史上重试分支裸调 self.agent.reset()，
+    把「缺依赖」报成 'NoneType' object has no attribute 'reset'。
+    """
+
+    def _runner_without_agent(self, tmp_path, max_retries=1):
+        config = RunnerConfig(
+            output_dir=str(tmp_path), max_retries=max_retries, device_id="dev1"
+        )
+        return TestRunner(
+            config=config,
+            agent=None,
+            assertion_checker=None,
+            screenshot_manager=None,
+            screen_record_manager=None,
+        )
+
+    def test_natural_language_step_gives_actionable_error(self, tmp_path):
+        """自然语言步骤应报「未安装 Open-AutoGLM」，而不是 AttributeError。"""
+        runner = self._runner_without_agent(tmp_path)
+        step = TestStep(action="点击搜索框", timeout=5, screenshot_after=False)
+
+        result = runner._execute_step(step)
+
+        assert result.status in (StepStatus.FAILED, StepStatus.ERROR)
+        msg = result.error_message or ""
+        assert "Open-AutoGLM" in msg, f"错误信息应点明缺失依赖，实际: {msg}"
+        assert "NoneType" not in msg, f"不应暴露空指针异常，实际: {msg}"
+
+    def test_retry_skipped_without_agent(self, tmp_path, monkeypatch):
+        """agent=None 且用例失败时，重试应被跳过且不抛 AttributeError。"""
+        import autoglm_test.runner as runner_module
+        monkeypatch.setattr(runner_module.time, "sleep", lambda s: None)
+
+        runner = self._runner_without_agent(tmp_path, max_retries=2)
+        case = TestCase(
+            id="NO-AGENT",
+            name="no-agent-case",
+            steps=[TestStep(action="点击搜索框", timeout=5, screenshot_after=False)],
+            timeout=30,
+        )
+
+        # 不应抛异常（历史上这里是 'NoneType' object has no attribute 'reset'）
+        result = runner.run_case(case)
+
+        assert result.status in (CaseStatus.FAILED, CaseStatus.ERROR)
+        err = " ".join(
+            (s.error_message or "") for s in (result.step_results or [])
+        )
+        assert "reset" not in err, f"不应因 agent.reset() 崩溃，实际: {err}"
+        assert "Open-AutoGLM" in err, f"应点明缺失依赖，实际: {err}"
+
+    def test_adb_step_still_runs_without_agent(self, tmp_path, monkeypatch):
+        """agent=None 时 @adb: 直通步骤仍应可执行（这是该模式的唯一可用能力）。"""
+        import autoglm_test.runner as runner_module
+
+        class _Completed:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        cmds: list[list[str]] = []
+        monkeypatch.setattr(
+            runner_module.subprocess, "run",
+            lambda cmd, **kw: (cmds.append(list(cmd)), _Completed())[1],
+        )
+        monkeypatch.setattr(runner_module.time, "sleep", lambda s: None)
+
+        runner = self._runner_without_agent(tmp_path)
+        step = TestStep(action="@adb:home", timeout=5, screenshot_after=False)
+
+        result = runner._execute_step(step)
+
+        assert result.status == StepStatus.PASSED
+        assert any("keyevent" in c for c in cmds), "@adb:home 应仍然下发 keyevent"
+
+
+class TestSubprocessEncoding:
+    """adb 调用必须显式 utf-8 解码。
+
+    中文 Windows 上 text=True 默认按 GBK 解码，adb 输出含非 GBK 字节时会抛
+    UnicodeDecodeError，且异常发生在 subprocess 读取线程里，堆栈看不出与 adb 有关。
+    """
+
+    def test_adb_run_passes_utf8_encoding(self, tmp_path, monkeypatch):
+        import autoglm_test.runner as runner_module
+
+        seen: dict = {}
+
+        class _Completed:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def _fake_run(cmd, **kwargs):
+            seen.update(kwargs)
+            return _Completed()
+
+        monkeypatch.setattr(runner_module.subprocess, "run", _fake_run)
+        monkeypatch.setattr(runner_module.time, "sleep", lambda s: None)
+
+        config = RunnerConfig(output_dir=str(tmp_path), device_id="dev1", max_retries=0)
+        runner = TestRunner(
+            config=config, agent=_make_agent(), assertion_checker=None,
+            screenshot_manager=None, screen_record_manager=None,
+        )
+        runner._adb_run(["shell", "echo", "ok"], 10, "@adb:test")
+
+        assert seen.get("encoding") == "utf-8", (
+            "adb 调用必须显式 encoding='utf-8'，否则中文 Windows 会用 GBK 解码"
+        )
+        assert seen.get("errors") == "replace", (
+            "应带 errors='replace'，个别不可解码字节不该中断整个用例"
+        )
+
+    def test_adb_run_survives_non_gbk_bytes(self, tmp_path, monkeypatch):
+        """adb 输出含非 GBK 字节时不应抛 UnicodeDecodeError。"""
+        import autoglm_test.runner as runner_module
+
+        class _Completed:
+            returncode = 0
+            # 用 utf-8 才能表示的字符（GBK 下会解码失败的典型场景）
+            stdout = "设备正常 \u2713 \U0001f4f1"
+            stderr = ""
+
+        monkeypatch.setattr(
+            runner_module.subprocess, "run", lambda cmd, **kw: _Completed()
+        )
+        monkeypatch.setattr(runner_module.time, "sleep", lambda s: None)
+
+        config = RunnerConfig(output_dir=str(tmp_path), device_id="dev1", max_retries=0)
+        runner = TestRunner(
+            config=config, agent=_make_agent(), assertion_checker=None,
+            screenshot_manager=None, screen_record_manager=None,
+        )
+
+        out = runner._adb_run(["shell", "getprop"], 10, "@adb:test")
+        assert "设备正常" in out
+
+
 class _RecordingAgent:
     """记录 run 调用次数的 Agent，用于验证 @adb 指令没走它。"""
 
@@ -1706,6 +1849,58 @@ def test_adb_shortcut_volume_up_sends_keyevent(tmp_path, monkeypatch):
     down = ["adb", "-s", "10.0.0.1:6520", "shell", "input", "keyevent", "KEYCODE_VOLUME_DOWN"]
     assert up in captured["cmds"], captured["cmds"]
     assert down in captured["cmds"], captured["cmds"]
+
+
+def test_adb_shortcut_recent_sends_app_switch(tmp_path, monkeypatch):
+    """@adb:recent 应发 KEYCODE_APP_SWITCH 进多任务，不调用 agent.run。
+
+    回归背景：手势导航下进多任务需要「底部上滑**并停顿**」，AI 的 swipe 抓不住
+    "停顿"这个时序，实测两条用例卡到超时（373s / 293s）判 error，截图显示
+    始终停在桌面。APP_SWITCH 是系统级 recent 键，与导航模式无关，确定性打开。
+    """
+    agent = _RecordingAgent()
+    config = RunnerConfig(
+        output_dir=str(tmp_path),
+        device_id="10.0.0.1:6520",
+        max_retries=0,
+    )
+    runner = TestRunner(
+        config=config,
+        agent=agent,
+        assertion_checker=None,
+        screenshot_manager=None,
+        screen_record_manager=None,
+    )
+
+    captured: dict[str, list] = {"cmds": []}
+
+    class _Completed:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def _fake_run(cmd, **kwargs):
+        captured["cmds"].append(list(cmd))
+        return _Completed()
+
+    import autoglm_test.runner as runner_module
+    monkeypatch.setattr(runner_module.subprocess, "run", _fake_run)
+
+    case = TestCase(
+        id="ADB-RECENT",
+        name="adb-recent-test",
+        steps=[TestStep(action="@adb:recent", timeout=5, screenshot_after=False)],
+        timeout=30,
+    )
+    result = runner.run_case(case)
+
+    assert result.status == CaseStatus.PASSED
+    assert agent.run_calls == []  # Agent 未被调用（否则又要靠 AI 划屏）
+    expected = [
+        "adb", "-s", "10.0.0.1:6520",
+        "shell", "input", "keyevent", "KEYCODE_APP_SWITCH",
+    ]
+    assert expected in captured["cmds"], captured["cmds"]
 
 
 def test_adb_shortcut_unknown_command_fails_step(tmp_path):
@@ -1924,6 +2119,138 @@ def test_adb_shortcut_edit_mode_longpress_blank_area(tmp_path, monkeypatch):
         "adb", "-s", "dev1", "shell", "input", "swipe",
         expected_x, expected_y, expected_x, expected_y, "800",
     ] in captured["cmds"]
+
+
+def _run_swipe_up_home_case(tmp_path, monkeypatch, *, size_stdout="Physical size: 1208x2644"):
+    """跑一条只含 @adb:swipe_up_home 的用例，返回 (result, agent, 执行过的 adb 命令列表)。"""
+    agent = _RecordingAgent()
+    config = RunnerConfig(output_dir=str(tmp_path), device_id="dev1", max_retries=0)
+    runner = TestRunner(
+        config=config, agent=agent, assertion_checker=None,
+        screenshot_manager=None, screen_record_manager=None,
+    )
+    captured: dict[str, list] = {"cmds": []}
+
+    class _Completed:
+        returncode = 0
+        stdout = size_stdout
+        stderr = ""
+
+    def _fake_run(cmd, **kwargs):
+        captured["cmds"].append(list(cmd))
+        return _Completed()
+
+    import autoglm_test.runner as runner_module
+    monkeypatch.setattr(runner_module.subprocess, "run", _fake_run)
+    monkeypatch.setattr(runner_module.time, "sleep", lambda s: None)
+
+    case = TestCase(
+        id="ADB-SWIPEUP",
+        name="adb-swipe-up-home-test",
+        steps=[TestStep(action="@adb:swipe_up_home", timeout=5, screenshot_after=False)],
+        timeout=30,
+    )
+    result = runner.run_case(case)
+    return result, agent, captured["cmds"]
+
+
+def test_adb_shortcut_swipe_up_home_from_bottom_edge(tmp_path, monkeypatch):
+    """@adb:swipe_up_home 应从屏幕最下沿上滑回桌面，不调用 agent。
+
+    手势导航的上滑必须紧贴屏底起手（实测起点须在屏高 99% 以内），
+    AI Agent 把"屏幕底部"理解偏上就滑不动，甚至改用 Back 键假装完成。
+    """
+    result, agent, cmds = _run_swipe_up_home_case(tmp_path, monkeypatch)
+
+    assert result.status == CaseStatus.PASSED
+    assert agent.run_calls == []
+    # 应读取分辨率（分辨率无关）
+    assert ["adb", "-s", "dev1", "shell", "wm", "size"] in cmds
+    # x 居中=604, 起点 y=int(2644*0.995)=2630（紧贴下沿）, 终点 y=int(2644*0.45)=1189
+    assert [
+        "adb", "-s", "dev1", "shell", "input", "swipe",
+        "604", "2630", "604", "1189", "200",
+    ] in cmds
+
+
+def test_adb_shortcut_swipe_up_home_start_y_clamped_within_screen(tmp_path, monkeypatch):
+    """起点比例贴近 1 时，y 应 clamp 到 height-1，不越界到屏幕外。
+
+    _env_float 只接受 (0,1) 开区间，故用 0.9999 —— 它 int() 后正好等于 height，
+    必须被 clamp 成 height-1，否则 input swipe 的 y 落在屏幕外。
+    """
+    monkeypatch.setenv("AUTOGLM_SWIPE_UP_HOME_START_Y_RATIO", "0.9999")
+    result, _agent, cmds = _run_swipe_up_home_case(tmp_path, monkeypatch)
+
+    assert result.status == CaseStatus.PASSED
+    swipes = [c for c in cmds if "swipe" in c]
+    assert swipes, "应执行 swipe"
+    # 命令形如 [adb, -s, dev1, shell, input, swipe, x, y1, x, y2, dur]
+    # 起点 y(索引 7) 必须是 2643 (=2644-1)，不能是 2644
+    assert swipes[0][7] == "2643"
+
+
+def test_adb_shortcut_swipe_up_home_env_override(tmp_path, monkeypatch):
+    """环境变量可覆盖 @adb:swipe_up_home 的起终点比例与时长。"""
+    monkeypatch.setenv("AUTOGLM_SWIPE_UP_HOME_START_Y_RATIO", "0.98")
+    monkeypatch.setenv("AUTOGLM_SWIPE_UP_HOME_END_Y_RATIO", "0.30")
+    monkeypatch.setenv("AUTOGLM_SWIPE_UP_HOME_DURATION_MS", "350")
+    result, _agent, cmds = _run_swipe_up_home_case(tmp_path, monkeypatch)
+
+    assert result.status == CaseStatus.PASSED
+    assert [
+        "adb", "-s", "dev1", "shell", "input", "swipe",
+        "604", str(int(2644 * 0.98)), "604", str(int(2644 * 0.30)), "350",
+    ] in cmds
+
+
+def test_adb_shortcut_swipe_up_home_falls_back_on_unparsable_size(tmp_path, monkeypatch):
+    """wm size 无法解析时，@adb:swipe_up_home 应回退默认分辨率 1080x2400。"""
+    result, _agent, cmds = _run_swipe_up_home_case(
+        tmp_path, monkeypatch, size_stdout="garbage output"
+    )
+
+    assert result.status == CaseStatus.PASSED
+    # 回退 1080x2400: x=540, 起点 y=int(2400*0.995)=2388, 终点 y=1080
+    assert [
+        "adb", "-s", "dev1", "shell", "input", "swipe",
+        "540", "2388", "540", "1080", "200",
+    ] in cmds
+
+
+def test_adb_shortcut_swipe_up_home_aliases(tmp_path, monkeypatch):
+    """gesture_home / swipe_home 应与 swipe_up_home 等价。"""
+    for alias in ("gesture_home", "swipe_home", "SWIPE_UP_HOME"):
+        agent = _RecordingAgent()
+        config = RunnerConfig(output_dir=str(tmp_path), device_id="dev1", max_retries=0)
+        runner = TestRunner(
+            config=config, agent=agent, assertion_checker=None,
+            screenshot_manager=None, screen_record_manager=None,
+        )
+        cmds: list[list[str]] = []
+
+        class _Completed:
+            returncode = 0
+            stdout = "Physical size: 1208x2644"
+            stderr = ""
+
+        import autoglm_test.runner as runner_module
+        monkeypatch.setattr(
+            runner_module.subprocess, "run",
+            lambda cmd, **kw: (cmds.append(list(cmd)), _Completed())[1],
+        )
+        monkeypatch.setattr(runner_module.time, "sleep", lambda s: None)
+
+        case = TestCase(
+            id=f"ADB-ALIAS-{alias}",
+            name="alias-test",
+            steps=[TestStep(action=f"@adb:{alias}", timeout=5, screenshot_after=False)],
+            timeout=30,
+        )
+        result = runner.run_case(case)
+        assert result.status == CaseStatus.PASSED, f"别名 {alias} 应被支持"
+        assert agent.run_calls == [], f"别名 {alias} 不应调用 agent"
+        assert any("swipe" in c for c in cmds), f"别名 {alias} 应执行 swipe"
 
 
 def test_adb_shortcut_edit_mode_falls_back_on_unparsable_size(tmp_path, monkeypatch):
@@ -3413,3 +3740,52 @@ class TestCaseHomeReset:
         runner._reset_to_home = lambda **kw: called.__setitem__("n", called["n"] + 1)
         runner.run_case(TestCase(id="C1", name="n", steps=[TestStep(action="x")]))
         assert called["n"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 非交互回调：自动化不能停下来等人按键
+# ---------------------------------------------------------------------------
+
+
+class TestNoninteractiveCallbacks:
+    """回归：phone_agent 默认回调是 input() 阻塞，无人值守跑会挂住整台设备。
+
+    线上现象：设备未登录 Infinix ID → 模型发 Take_over → 日志停在
+    "Press Enter after completing manual operation..." 不再前进。
+    """
+
+    def test_takeover_raises_instead_of_blocking(self):
+        """人工接管请求必须抛异常，不能调 input()。"""
+        from autoglm_test.exceptions import ManualInterventionRequired
+        from autoglm_test.runner import noninteractive_takeover
+
+        with pytest.raises(ManualInterventionRequired) as ex:
+            noninteractive_takeover("检测到您未登录系统，需要登录账号以继续任务")
+
+        msg = str(ex.value)
+        # 要能看出「是什么请求」和「为什么没等」
+        assert "未登录" in msg
+        assert "不阻塞" in msg
+
+    def test_confirmation_denies_instead_of_blocking(self):
+        """敏感操作确认一律拒绝（False），不能调 input()。"""
+        from autoglm_test.runner import noninteractive_confirmation
+
+        assert noninteractive_confirmation("删除所有照片") is False
+
+    def test_callbacks_never_read_stdin(self, monkeypatch):
+        """两个回调都不许碰 stdin —— 碰了就说明还会阻塞。"""
+        from autoglm_test.exceptions import ManualInterventionRequired
+        from autoglm_test.runner import (
+            noninteractive_confirmation,
+            noninteractive_takeover,
+        )
+
+        def _boom(*a, **kw):
+            raise AssertionError("回调读了 stdin，无人值守会卡死")
+
+        monkeypatch.setattr("builtins.input", _boom)
+
+        assert noninteractive_confirmation("x") is False
+        with pytest.raises(ManualInterventionRequired):
+            noninteractive_takeover("y")

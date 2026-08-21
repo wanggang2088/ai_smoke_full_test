@@ -344,7 +344,15 @@ class DeviceReadinessChecker:
             cmd.extend(["-s", self.device_id])
         cmd.extend(args)
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=_ADB_CMD_TIMEOUT, check=True
+            cmd,
+            capture_output=True,
+            text=True,
+            # 显式 utf-8：text=True 默认按系统 locale 解码，中文 Windows 上是 GBK，
+            # adb 输出含非 GBK 字节时会抛 UnicodeDecodeError（堆栈在读取线程里，难排查）
+            encoding="utf-8",
+            errors="replace",
+            timeout=_ADB_CMD_TIMEOUT,
+            check=True,
         )
         return (proc.stdout or "").strip()
 

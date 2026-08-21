@@ -20,6 +20,7 @@ from autoglm_test import cmd_assertion
 from autoglm_test.exceptions import (
     AssertionCheckError,
     DeviceConnectionError,
+    ManualInterventionRequired,
     StepTimeoutError,
 )
 from autoglm_test.filter import filter_cases
@@ -49,6 +50,43 @@ from autoglm_test.diagnostic_artifact import DiagnosticArtifact, write_artifact
 from autoglm_test.screenshot_diagnostics import ScreenshotDiagnostics
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# 非交互回调（传给 PhoneAgent，替掉 phone_agent 默认的 input() 阻塞）
+#
+# phone_agent 默认实现见 Open-AutoGLM/phone_agent/actions/handler.py：
+#   _default_takeover     → input("...Press Enter after completing manual operation...")
+#   _default_confirmation → input("Sensitive operation: ...Confirm? (Y/N): ")
+# 这两个在**无人值守**的自动化里是致命的：设备一旦触发（未登录账号、验证码、
+# 敏感操作），进程就停在等键盘输入，直到有人发现。实测门禁跑批里出现过
+# 「检测到您未登录系统，需要登录账号以继续任务」+ 卡死。
+# ---------------------------------------------------------------------------
+
+
+def noninteractive_takeover(message: str) -> None:
+    """人工接管请求 → 直接抛异常终止该步，不等键盘。
+
+    归因上是**环境未就绪**（设备没登录/需验证码），不是被测代码的问题。
+    抛异常让这一步判失败、继续跑下一条用例，而不是挂住整台设备。
+    """
+    raise ManualInterventionRequired(
+        f"模型请求人工接管（自动化已拒绝，不阻塞等待）: {message}；"
+        "多为设备环境未就绪（未登录账号 / 需验证码 / 需授权），请先准备好设备环境"
+    )
+
+
+def noninteractive_confirmation(message: str) -> bool:
+    """敏感操作确认 → 一律拒绝（返回 False），不等键盘。
+
+    默认拒绝而非默认同意：冒烟用例不该依赖"确认执行敏感操作"才能过；
+    真需要这类操作的用例应显式用 `@adb:` 直通指令表达，而不是让模型
+    在自动化跑批里替我们点"同意"。
+    """
+    logger.warning(
+        "模型请求敏感操作确认，自动化下一律拒绝（不阻塞等待）: %s", message
+    )
+    return False
 
 
 def _log_assert(action: str, assert_result: AssertResult | None, *, skipped: bool = False) -> None:
@@ -159,12 +197,20 @@ CASE_REF_PREFIX = "@case:"
 # ${SECRETS.namespace.field} 变量替换正则
 _SECRETS_RE = re.compile(r"\$\{SECRETS\.([^.\}\s]+)\.([^\}\s]+)\}")
 
-# keyevent 类直通：@adb:home / @adb:back / @adb:volume_up / @adb:volume_down / @adb:volume_mute
+# keyevent 类直通：@adb:home / @adb:back / @adb:recent / @adb:volume_up / @adb:volume_down / @adb:volume_mute
 # 物理按键（音量键）不是触摸事件，record_case 的 getevent 状态机抓不到，必须用 @adb 直通
 # 由 runner 绕开录制与大模型直接 input keyevent 执行（project-rules §6）。
+#
+# @adb:recent —— 进最近任务（多任务）界面。
+#   为什么必须直通：手势导航下进多任务要「从屏幕底部上滑**并停顿**」，
+#   AI 视觉 Agent 的 swipe 抓不住"停顿"这个时序特征，实测两条用例都卡到超时
+#   （373s / 293s，最后判 error），而截图显示始终停在桌面、压根没进多任务。
+#   KEYCODE_APP_SWITCH 是系统级的 recent 键事件，与导航模式（手势/三键）无关，
+#   确定性地打开多任务界面。
 _ADB_KEYEVENT_MAP = {
     "home": "KEYCODE_HOME",
     "back": "KEYCODE_BACK",
+    "recent": "KEYCODE_APP_SWITCH",
     "volume_up": "KEYCODE_VOLUME_UP",
     "volume_down": "KEYCODE_VOLUME_DOWN",
     "volume_mute": "KEYCODE_VOLUME_MUTE",
@@ -251,6 +297,30 @@ _ADB_REBOOT_KEYS = {"reboot"}
 #   AUTOGLM_EDIT_MODE_Y_RATIO      固定/回退落点 y 占屏高比例(默认 0.18)
 #   AUTOGLM_EDIT_MODE_LONGPRESS_MS 长按时长毫秒(默认 800)
 _ADB_EDIT_MODE_KEYS = {"edit_mode"}
+
+# 手势导航「底部上滑回桌面」：@adb:swipe_up_home
+# 为什么必须 adb 直通：手势导航的上滑必须从屏幕**最下沿**起手(实测起点须落在屏高
+# 99% 以内),AI 视觉 Agent 把"屏幕底部"理解成偏上的位置时滑动完全无效;更糟的是
+# Agent 发现滑不动会**自作主张改用 Back 键**代替,然后报告"任务完成"——断言"已回到
+# 桌面"照样 PASS,但上滑手势一次都没被验证(假绿)。
+#
+# 为什么用 adb 仍算真验手势：`input swipe` 在驱动层注入真实触摸事件序列,
+# SystemUI 的手势识别器与真手指走同一条判定路径,不是绕过手势、而是稳定地触发它。
+#
+# 可用环境变量覆盖(无需改代码):
+#   AUTOGLM_SWIPE_UP_HOME_START_Y_RATIO  起点 y 占屏高比例(默认 0.995,须紧贴下沿)
+#   AUTOGLM_SWIPE_UP_HOME_END_Y_RATIO    终点 y 占屏高比例(默认 0.45)
+#   AUTOGLM_SWIPE_UP_HOME_DURATION_MS    滑动时长毫秒(默认 200)
+_ADB_SWIPE_UP_HOME_KEYS = {"swipe_up_home", "gesture_home", "swipe_home"}
+# 起点纵向位置占屏高比例：必须紧贴屏幕最下沿,否则系统不识别为导航手势
+_SWIPE_UP_HOME_START_Y_RATIO = 0.995
+# 终点纵向位置占屏高比例：滑到屏幕中部即可触发回桌面
+_SWIPE_UP_HOME_END_Y_RATIO = 0.45
+# 滑动时长(毫秒)：过慢会被识别成"上滑进多任务",200ms 实测稳定回桌面
+_SWIPE_UP_HOME_DURATION_MS = 200
+# 手势动画+Launcher 重绘的稳定等待(秒)
+_SWIPE_UP_HOME_SETTLE_SEC = 1.5
+
 # 长按时长(毫秒),需明显大于系统长按阈值(通常 ~400ms)
 _EDIT_MODE_LONGPRESS_MS = 800
 # 固定/回退落点的纵向位置占屏幕高度比例(顶部空白带,避开应用图标)
@@ -488,6 +558,8 @@ class TestRunner:
                     cmd,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=30,
                 )
 
@@ -501,6 +573,8 @@ class TestRunner:
                     verify_cmd,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=10,
                 )
                 if verify.returncode == 0:
@@ -1077,7 +1151,7 @@ class TestRunner:
         """处理 @adb: 开头的快捷指令，跳过 PhoneAgent。
 
         支持六类:
-          - keyevent : @adb:home / @adb:back
+          - keyevent : @adb:home / @adb:back / @adb:recent / @adb:volume_*
           - shell 序列(屏幕旋转等物理操作): @adb:rotate_landscape / @adb:rotate_portrait / @adb:rotate_auto
           - 整机重启: @adb:reboot
           - 桌面编辑模式: @adb:edit_mode
@@ -1140,6 +1214,11 @@ class TestRunner:
         # 4.5) 清引导弹窗类：@adb:dismiss_popups（刷机开机后的首次使用教程弹窗）
         if raw_key in _ADB_DISMISS_POPUP_KEYS:
             self._dismiss_popups(adb_timeout, action)
+            return 0
+
+        # 4.6) 手势导航上滑回桌面类：@adb:swipe_up_home
+        if raw_key in _ADB_SWIPE_UP_HOME_KEYS:
+            self._swipe_up_home(adb_timeout, action)
             return 0
 
         # 5) 文件传输类：@adb:push <local> <remote> / @adb:pull <remote> <local>
@@ -1219,6 +1298,42 @@ class TestRunner:
         )
         # 等编辑模式动画稳定,再交给后续步骤/断言
         time.sleep(1.5)
+
+    def _swipe_up_home(self, timeout: int, action: str) -> None:
+        """手势导航「从底部上滑回桌面」（分辨率无关，起点紧贴屏幕最下沿）。
+
+        用 `input swipe` 从屏底最下沿滑到屏幕中部。起点 y 必须落在屏高 99% 以上，
+        否则系统不把它识别为导航手势、滑动完全无效（实测从屏幕中部滑无任何反应）。
+        比例、时长可用环境变量覆盖（详见模块顶部 AUTOGLM_SWIPE_UP_HOME_* 说明）。
+        """
+        width, height = self._get_screen_size(timeout, action)
+        start_y_ratio = _env_float(
+            "AUTOGLM_SWIPE_UP_HOME_START_Y_RATIO", _SWIPE_UP_HOME_START_Y_RATIO
+        )
+        end_y_ratio = _env_float(
+            "AUTOGLM_SWIPE_UP_HOME_END_Y_RATIO", _SWIPE_UP_HOME_END_Y_RATIO
+        )
+        duration_ms = _env_int(
+            "AUTOGLM_SWIPE_UP_HOME_DURATION_MS", _SWIPE_UP_HOME_DURATION_MS
+        )
+
+        x = width // 2
+        # clamp 到屏内最后一行像素，避免 ratio=1.0 时 y 越界
+        start_y = min(int(height * start_y_ratio), height - 1)
+        end_y = int(height * end_y_ratio)
+        logger.info(
+            "@adb:swipe_up_home 上滑回桌面: (%d, %d) -> (%d, %d) dur=%dms",
+            x, start_y, x, end_y, duration_ms,
+        )
+        self._adb_run(
+            [
+                "shell", "input", "swipe",
+                str(x), str(start_y), str(x), str(end_y), str(duration_ms),
+            ],
+            timeout, action,
+        )
+        # 等手势动画 + Launcher 重绘稳定,再交给后续断言截图
+        time.sleep(_SWIPE_UP_HOME_SETTLE_SEC)
 
     def _find_blank_point(
         self, width: int, height: int, timeout: int, action: str
@@ -1487,7 +1602,17 @@ class TestRunner:
         cmd.extend(args)
         try:
             proc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=timeout, check=False
+                cmd,
+                capture_output=True,
+                text=True,
+                # 显式 utf-8 + errors=replace：text=True 默认按系统 locale 解码，
+                # 中文 Windows 上是 GBK，一旦 adb 输出里出现非 GBK 字节就抛
+                # UnicodeDecodeError: 'gbk' codec can't decode byte ...，
+                # 而且异常发生在 subprocess 的读取线程里，堆栈完全看不出跟 adb 有关。
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
             )
         except subprocess.TimeoutExpired as exc:
             raise StepTimeoutError(
@@ -1516,6 +1641,10 @@ class TestRunner:
                 cmd,
                 capture_output=True,
                 text=True,
+                # 见 _adb_capture 中的说明：必须显式 utf-8，否则中文 Windows
+                # 会用 GBK 解码 adb 输出并在遇到非 GBK 字节时崩在读取线程里
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 check=True,
             )
@@ -1557,7 +1686,21 @@ class TestRunner:
 
         Raises:
             StepTimeoutError: 执行超过 timeout 秒时抛出。
+            RuntimeError: agent 不可用（未安装 Open-AutoGLM）时抛出，
+                带明确的安装指引，而不是让调用方收到一个
+                'NoneType' object has no attribute 'run' 的空指针异常。
         """
+        # 未安装 Open-AutoGLM 时 __main__ 以 agent=None 构造 runner：
+        # 此时只有 @adb: 直通步骤能跑，自然语言步骤走到这里必然失败。
+        # 提前给出可执行的错误信息，避免报成看不懂的 AttributeError。
+        if self.agent is None:
+            raise RuntimeError(
+                "PhoneAgent 不可用：未安装 Open-AutoGLM，无法执行自然语言步骤"
+                f"（{action[:40]}）。请先安装（参考 setup.bat 或"
+                " pip install -e <Open-AutoGLM 路径>）；"
+                "未安装时仅 @adb: 直通步骤与 @adb: 命令断言可执行。"
+            )
+
         result_holder: list = []
         exception_holder: list[Exception] = []
 
@@ -1915,9 +2058,30 @@ class TestRunner:
                     )
 
             # 3. 重试逻辑
-            if case_status != CaseStatus.PASSED and self.config.max_retries > 0:
+            #
+            # agent 可能为 None：未安装 Open-AutoGLM 时 __main__ 会以 agent=None 构造
+            # runner（此时只有 @adb: 直通步骤 + @adb: 命令断言可跑）。这种环境下自然
+            # 语言步骤必然失败并走到这里，若直接 self.agent.reset() 会抛
+            # AttributeError: 'NoneType' object has no attribute 'reset'，
+            # 把「缺依赖」这个真实原因盖成一个看不懂的空指针异常。
+            # 没有 agent 时重试也不可能变好（同样跑不了自然语言步骤），直接跳过。
+            if (
+                case_status != CaseStatus.PASSED
+                and self.config.max_retries > 0
+                and self.agent is None
+            ):
+                logger.warning(
+                    "未安装 Open-AutoGLM（agent 不可用），跳过用例 %s 的重试；"
+                    "自然语言步骤需安装后才能执行",
+                    case.id,
+                )
+            elif case_status != CaseStatus.PASSED and self.config.max_retries > 0:
                 for _retry in range(self.config.max_retries):
-                    self.agent.reset()
+                    # reset 失败不应掩盖原始失败原因（与本文件其余两处 reset 保持一致）
+                    try:
+                        self.agent.reset()
+                    except Exception as reset_exc:  # noqa: BLE001
+                        logger.warning("重试前 agent.reset() 失败: %s", reset_exc)
 
                     # 重新执行 setup (需求 8.4)
                     setup_passed, _ = self._run_setup(case)

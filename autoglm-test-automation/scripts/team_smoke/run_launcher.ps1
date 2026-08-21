@@ -37,17 +37,17 @@ param(
     [string]$DeviceId = "16306705AR100136",
 
     # 套件 YAML 路径（相对包根）
-    [string]$SuitePath = "scripts\team_smoke\smoke_cases\launcher\casesmp_1.yaml",
+    [string]$SuitePath = "scripts\team_smoke\smoke_cases\launcher\gate_cases.yaml",
 
     # 输出目录（相对包根）
-    [string]$Output = "scripts\team_smoke\smoke_cases\launcher\_run_results",
+    [string]$Output = "scripts\team_smoke\smoke_cases\launcher\_gate_run",
 
     # 录屏保留策略: all / failed_only / none
     [ValidateSet("all", "failed_only", "none")]
     [string]$Record = "failed_only",
 
     # 日志文件路径（相对包根）
-    [string]$LogFile = "scripts\team_smoke\smoke_cases\launcher\_run.log",
+    [string]$LogFile = "scripts\team_smoke\smoke_cases\launcher\_gate_run.log",
 
     # 透传给 `autoglm_test run` 的额外参数
     [string[]]$ExtraArgs = @()

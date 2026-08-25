@@ -17,6 +17,7 @@ from typing import Any, Protocol
 
 from autoglm_test.assertion import AssertionChecker
 from autoglm_test import cmd_assertion
+from autoglm_test import luma_assertion
 from autoglm_test.exceptions import (
     AssertionCheckError,
     DeviceConnectionError,
@@ -257,6 +258,24 @@ _EDIT_MODE_DUMP_REMOTE = "/sdcard/_edit_mode_dump.xml"
 
 _ADB_DISMISS_POPUP_KEYS = {"dismiss_popups", "dismiss_popup", "clear_popups"}
 
+# 坐标落点校验（replay_anchor）用的 dump 落地路径。与弹窗清理分开用不同文件名，
+# 避免两者在同一步里交叉覆盖读到半截 XML。
+_ANCHOR_DUMP_REMOTE = "/sdcard/_anchor_dump.xml"
+
+# 自愈的最大位移（占屏幕对角线的比例）。超出就**不自愈**、退回用例原坐标。
+#
+# 为什么必须有这个上限：自愈的前提是"用例坐标大体可信、只是有小幅漂移"。当命中的
+# 控件离用例坐标很远时，更可能是匹配到了同名的**无关控件**，此时跳过去点是比不自愈
+# 更糟的结果 —— 真机踩过：桌面编辑态那一步 dump 恰好拿到了非编辑态的控件树，
+# `text=Settings` 只命中桌面的 Settings **应用图标**（y≈955），于是从编辑栏入口
+# (999,2472) 一路自愈到 (1021,955)，直接点开了系统设置 app，把整条用例带偏、
+# 触发整例重试。退回原坐标最差也只是回到"没有锚点校验"的老行为，不会更差。
+#
+# 0.20 的依据（1208x2644 实测，对角线 2907px）：
+#   风格行平移导致的正常自愈位移 151px = 5.2%  → 远低于阈值，照常自愈
+#   上述误命中的位移           1517px = 52%   → 远高于阈值，拒绝自愈
+_ANCHOR_HEAL_MAX_DIST_RATIO = 0.20
+
 _ADB_SHELL_SEQUENCES = {
     "rotate_portrait": [
         ["settings", "put", "system", "accelerometer_rotation", "0"],
@@ -406,6 +425,8 @@ class TestRunner:
         self.config = config
         self.agent = agent
         self.assertion_checker = assertion_checker
+        # @luma: 相对比较的基准来源；每条用例开始时清空，避免跨用例串基准
+        self.luma_tracker = luma_assertion.LumaTracker()
         self.screenshot_manager = screenshot_manager or ScreenshotManager(
             output_dir=config.output_dir,
             device_id=config.device_id,
@@ -712,13 +733,19 @@ class TestRunner:
             elif replay_ratio:
                 # 坐标优先：把归一化比例坐标还原为当前设备像素直接 adb tap
                 # （同机/同系列一次必中、不调 AI、换分辨率自动缩放）。断言未过再视觉兜底。
-                self._run_replay_tap(replay_ratio, step.timeout, step.action)
+                self._run_replay_tap(
+                    replay_ratio, step.timeout, step.action,
+                    getattr(step, "replay_anchor", None),
+                )
                 used_replay_tap = True
                 agent_steps = 0
             elif replay_swipe:
                 # 滑动坐标优先：把归一化比例坐标还原为像素直接 adb swipe
                 # （专治从屏幕边缘触发侧边栏/手势导航等 swipe 操作）。断言未过再视觉兜底。
-                self._run_replay_swipe(replay_swipe, step.timeout, step.action)
+                self._run_replay_swipe(
+                    replay_swipe, step.timeout, step.action,
+                    getattr(step, "replay_anchor", None),
+                )
                 used_replay_tap = True  # 复用同一「坐标优先+视觉兜底」逻辑
                 agent_steps = 0
             elif exec_mode == "replay":
@@ -761,6 +788,18 @@ class TestRunner:
                 and cmd_assertion.is_cmd_assertion(step.assertion)
             ):
                 assert_result = self._run_cmd_assertion(step)
+                if not assert_result.passed:
+                    status = StepStatus.FAILED
+
+            # 4.6 亮度断言（@luma:）：区域平均亮度的确定性比较，同样不调大模型。
+            #     专治"变暗/变亮"这类**相对**判据 —— 视觉裁判每次只看一张截图，
+            #     没有前一张做参照，只能按绝对观感答"这图挺亮的"，造成假失败。
+            elif (
+                step.assertion
+                and status == StepStatus.PASSED
+                and luma_assertion.is_luma_assertion(step.assertion)
+            ):
+                assert_result = self._run_luma_assertion(step)
                 if not assert_result.passed:
                     status = StepStatus.FAILED
 
@@ -1034,13 +1073,20 @@ class TestRunner:
         return None, shot_path
 
     def _run_replay_tap(
-        self, replay_ratio: list[float], timeout: int, action: str
+        self,
+        replay_ratio: list[float],
+        timeout: int,
+        action: str,
+        replay_anchor: str | None = None,
     ) -> None:
         """坐标优先回放：把归一化比例坐标 ``[rx, ry]`` 还原为当前设备像素并 adb tap。
 
         分辨率无关：回放时读当前设备 ``wm size`` 还原像素，换分辨率自动缩放、用例
         不用改。比例越界自动 clamp 到屏内 ``[0,w) × [0,h)``。专治"选第N个小目标"
         （色块/形状/缩略图）——执行端 agent 估小目标坐标极不稳，比例坐标一次必中。
+
+        带 ``replay_anchor`` 时先做落点校验：比例点不在锚点控件内就自愈到控件中心，
+        锚点不存在直接抛错（详见 TestStep.replay_anchor 的注释）。
         """
         try:
             rx, ry = float(replay_ratio[0]), float(replay_ratio[1])
@@ -1053,6 +1099,35 @@ class TestRunner:
         y = int(round(min(max(ry, 0.0), 1.0) * height))
         x = max(0, min(width - 1, x))
         y = max(0, min(height - 1, y))
+
+        bounds = (
+            self._resolve_anchor(replay_anchor, adb_timeout, action, hint=(x, y))
+            if replay_anchor else None
+        )
+        if bounds is not None:
+            ax1, ay1, ax2, ay2 = bounds
+            if ax1 <= x <= ax2 and ay1 <= y <= ay2:
+                logger.info(
+                    "replay 落点校验通过: anchor=%s (%d,%d) ∈ [%d,%d][%d,%d]",
+                    replay_anchor, x, y, ax1, ay1, ax2, ay2,
+                )
+            else:
+                cx, cy = (ax1 + ax2) // 2, (ay1 + ay2) // 2
+                if self._heal_within_limit((x, y), (cx, cy), width, height):
+                    logger.warning(
+                        "replay 落点校验未通过，已自愈到锚点中心: anchor=%s "
+                        "用例坐标=(%d,%d) 不在控件 [%d,%d][%d,%d] 内 → 改点 (%d,%d) | %s",
+                        replay_anchor, x, y, ax1, ay1, ax2, ay2, cx, cy, action[:40],
+                    )
+                    x, y = cx, cy
+                else:
+                    logger.warning(
+                        "replay 落点校验未通过，但锚点离用例坐标过远（疑似匹配到同名的"
+                        "无关控件），**拒绝自愈、沿用用例坐标**: anchor=%s "
+                        "用例坐标=(%d,%d) 控件中心=(%d,%d) 控件 [%d,%d][%d,%d] | %s",
+                        replay_anchor, x, y, cx, cy, ax1, ay1, ax2, ay2, action[:40],
+                    )
+
         logger.info(
             "replay 坐标点击: ratio=(%.4f,%.4f) → (%d,%d) @ %dx%d | %s",
             rx, ry, x, y, width, height, action[:40],
@@ -1063,8 +1138,147 @@ class TestRunner:
         # 等点击后界面响应稳定，再交后续断言截图
         time.sleep(0.8)
 
+    def _resolve_anchor(
+        self,
+        anchor: str,
+        timeout: int,
+        action: str,
+        hint: tuple[int, int] | None = None,
+    ) -> tuple[int, int, int, int] | None:
+        """dump 控件树，返回锚点控件的 bounds ``(x1, y1, x2, y2)``；定位不到返回 None。
+
+        ``anchor`` 形如 ``text=Classic`` / ``id=seekBar``：
+          · ``text=`` 先精确匹配 text，未命中再精确匹配 content-desc（图标按钮常只有后者）。
+            **不做模糊包含匹配** —— "Classic" 用包含会同时命中 "Classic Mode"，
+            选错控件比找不到更难查。
+          · ``id=`` 匹配 resource-id 的 ``/`` 后缀，用例不必写全包名前缀
+            （前缀随 applicationId 变，写全会在换品牌包名时失效）。
+
+        **找不到（或 dump 失败）一律返回 None，不抛错**：锚点的定位是「坐标优先 +
+        视觉兜底」链路上的一次**改进尝试**，不该成为新的失败来源。抛错会让该步直接
+        ERROR、**跳过视觉兜底**，等于把框架最重要的容错能力关掉了。返回 None 后调用方
+        沿用用例原坐标继续执行，最差退回"没有锚点校验"的老行为，再由断言判定 →
+        判否时照常走 AI 视觉兜底。
+        """
+        kind, _, value = anchor.partition("=")
+        kind = kind.strip().lower()
+        value = value.strip()
+        try:
+            xml = self._adb_run(
+                [
+                    "shell",
+                    f"uiautomator dump {_ANCHOR_DUMP_REMOTE} >/dev/null 2>&1; "
+                    f"cat {_ANCHOR_DUMP_REMOTE}; rm -f {_ANCHOR_DUMP_REMOTE}",
+                ],
+                timeout, action,
+            )
+        except Exception as exc:  # noqa: BLE001 - 校验失败不该改变用例结论
+            logger.warning(
+                "锚点校验 dump 控件树失败，跳过校验、沿用用例坐标（anchor=%s）: %s",
+                anchor, exc,
+            )
+            return None
+
+        cands = self._find_anchor_candidates(xml, kind, value)
+        if not cands:
+            logger.warning(
+                "锚点控件未找到，跳过校验、沿用用例坐标: anchor=%s | %s。"
+                "（可能当前不在预期界面，或该控件文案/resource-id 在本机型上有差异；"
+                "后续由断言判定，判否会走 AI 视觉兜底）",
+                anchor, action[:40],
+            )
+            return None
+        return self._pick_anchor(cands, hint)
+
+    @staticmethod
+    def _find_anchor_candidates(
+        xml: str, kind: str, value: str
+    ) -> list[tuple[int, int, int, int]]:
+        """在 uiautomator XML 里按 text / content-desc / resource-id 后缀找**所有**候选 bounds。
+
+        返回全部候选而不是第一个：同一文案在一屏上出现多次是常态，取第一个会选错。
+        实测例子——桌面编辑态下 `text=Settings` 同时命中「桌面的 Settings 应用图标」
+        （y≈0.36）和「底部编辑栏的 Settings 入口」（y≈0.935）；取第一个会点开设置 app，
+        比不加校验更糟。由调用方结合用例坐标挑最近的那个。
+
+        ``text`` 类：text 精确命中优先，一个都没有才退回 content-desc（图标按钮常只有
+        后者）。两类不混在一起排序，避免 content-desc 的巧合命中挤掉真正的文本控件。
+        """
+        text_hits: list[tuple[int, int, int, int]] = []
+        desc_hits: list[tuple[int, int, int, int]] = []
+        id_hits: list[tuple[int, int, int, int]] = []
+        for m in re.finditer(r"<node\b[^>]*/?>", xml or ""):
+            tag = m.group(0)
+            b = re.search(
+                r'\bbounds="\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]"', tag
+            )
+            if not b:
+                continue
+            bounds = (int(b.group(1)), int(b.group(2)),
+                      int(b.group(3)), int(b.group(4)))
+            if kind == "id":
+                rid_m = re.search(r'\bresource-id="([^"]*)"', tag)
+                rid = rid_m.group(1) if rid_m else ""
+                if rid and rid.rsplit("/", 1)[-1] == value:
+                    id_hits.append(bounds)
+                continue
+            t_m = re.search(r'\btext="([^"]*)"', tag)
+            if t_m and t_m.group(1) == value:
+                text_hits.append(bounds)
+                continue
+            d_m = re.search(r'\bcontent-desc="([^"]*)"', tag)
+            if d_m and d_m.group(1) == value:
+                desc_hits.append(bounds)
+        if kind == "id":
+            return id_hits
+        return text_hits or desc_hits
+
+    @staticmethod
+    def _heal_within_limit(
+        src: tuple[int, int], dst: tuple[int, int], width: int, height: int
+    ) -> bool:
+        """自愈位移是否在允许范围内（占屏幕对角线 <= _ANCHOR_HEAL_MAX_DIST_RATIO）。
+
+        见 _ANCHOR_HEAL_MAX_DIST_RATIO 的注释：位移过大更可能是匹配到同名的无关控件，
+        跳过去点比不自愈更糟。
+        """
+        diag = (width ** 2 + height ** 2) ** 0.5
+        if diag <= 0:
+            return False
+        dist = ((dst[0] - src[0]) ** 2 + (dst[1] - src[1]) ** 2) ** 0.5
+        return dist <= diag * _ANCHOR_HEAL_MAX_DIST_RATIO
+
+    @staticmethod
+    def _pick_anchor(
+        cands: list[tuple[int, int, int, int]], hint: tuple[int, int] | None
+    ) -> tuple[int, int, int, int]:
+        """从候选里挑一个：优先「包含用例坐标」的，否则取中心离用例坐标最近的。
+
+        这条规则决定了 replay_anchor 的语义是「**坐标说大概在哪、锚点说是什么**」，
+        而不是「锚点无条件覆盖坐标」。好处是同名控件不会让落点跨半个屏幕跳到无关处，
+        列表平移这类小幅漂移又能被就近纠正。
+
+        没有 hint（理论上不会发生，防御性分支）时取第一个候选。
+        """
+        if hint is None:
+            return cands[0]
+        hx, hy = hint
+        for x1, y1, x2, y2 in cands:
+            if x1 <= hx <= x2 and y1 <= hy <= y2:
+                return (x1, y1, x2, y2)
+
+        def _dist(b: tuple[int, int, int, int]) -> float:
+            cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+            return (cx - hx) ** 2 + (cy - hy) ** 2
+
+        return min(cands, key=_dist)
+
     def _run_replay_swipe(
-        self, replay_swipe: list[float], timeout: int, action: str
+        self,
+        replay_swipe: list[float],
+        timeout: int,
+        action: str,
+        replay_anchor: str | None = None,
     ) -> None:
         """坐标优先滑动回放：把归一化比例坐标 ``[rx1,ry1,rx2,ry2(,dur)]`` 还原为像素并 adb swipe。
 
@@ -1088,6 +1302,41 @@ class TestRunner:
 
         x1, y1 = _px(rx1, width), _px(ry1, height)
         x2, y2 = _px(rx2, width), _px(ry2, height)
+
+        bounds = (
+            self._resolve_anchor(
+                replay_anchor, adb_timeout, action,
+                hint=((x1 + x2) // 2, (y1 + y2) // 2),
+            )
+            if replay_anchor else None
+        )
+        if bounds is not None:
+            ax1, ay1, ax2, ay2 = bounds
+            # y 取锚点控件中心：滑块的横向范围是边距撑满的（比例稳），
+            # 纵向位置才随整页布局（宽高比/DPI/是否有刘海）漂移。
+            cy = (ay1 + ay2) // 2
+            mid_x, mid_y = (x1 + x2) // 2, (y1 + y2) // 2
+            if not self._heal_within_limit((mid_x, mid_y), (mid_x, cy), width, height):
+                # 与 tap 同一条安全规则：位移过大说明大概率匹配到了同名无关控件，
+                # 沿用用例原坐标（最差退回"没有锚点校验"的老行为），不跳过去。
+                logger.warning(
+                    "replay 滑动锚点离用例坐标过远（疑似匹配到无关控件），"
+                    "**拒绝校正、沿用用例坐标**: anchor=%s 控件 [%d,%d][%d,%d] "
+                    "用例 y=%d 控件中心 y=%d | %s",
+                    replay_anchor, ax1, ay1, ax2, ay2, mid_y, cy, action[:40],
+                )
+            else:
+                # x 夹进控件横向范围，避免"拖到端点"被算成屏幕边缘而触发系统侧滑手势
+                nx1 = max(ax1, min(ax2, x1))
+                nx2 = max(ax1, min(ax2, x2))
+                if (nx1, cy, nx2, cy) != (x1, y1, x2, y2):
+                    logger.info(
+                        "replay 滑动按锚点校正: anchor=%s [%d,%d][%d,%d] | "
+                        "(%d,%d)→(%d,%d) 改为 (%d,%d)→(%d,%d) | %s",
+                        replay_anchor, ax1, ay1, ax2, ay2,
+                        x1, y1, x2, y2, nx1, cy, nx2, cy, action[:40],
+                    )
+                x1, y1, x2, y2 = nx1, cy, nx2, cy
 
         logger.info(
             "replay 坐标滑动: ratio=(%.4f,%.4f)→(%.4f,%.4f) dur=%dms"
@@ -1583,6 +1832,46 @@ class TestRunner:
 
         return cmd_assertion.evaluate(spec, _run)
 
+    def _run_luma_assertion(self, step: TestStep) -> AssertResult:
+        """执行亮度断言（assertion 以 @luma: 开头）：算区域平均亮度就地判定。
+
+        相对 matcher（darker/brighter）拿同一用例内**同一区域**上一次采样作基准；
+        判定完成后把本次值写回 tracker，供下一步比较。
+
+        截图取当前最新一张（步骤执行后已截）。取不到截图或 Pillow 缺失时抛
+        RuntimeError → 步骤 ERROR → 归 platform_failure，不会误报成业务失败。
+
+        Returns:
+            AssertResult（confidence=1.0，属确定性业务判定）。
+
+        Raises:
+            LumaAssertionSyntaxError: 断言写法不合法（正常应在 loader 校验期就拦住）。
+            RuntimeError: 无截图 / Pillow 缺失 / 图片无法解析。
+        """
+        spec = luma_assertion.parse(step.assertion or "")
+        latest = (
+            self.screenshot_manager.get_latest() if self.screenshot_manager else None
+        )
+        if latest is None or not getattr(latest, "base64_content", ""):
+            raise RuntimeError(
+                f"@luma: 断言需要当前步骤截图，但未取到（assertion={spec.raw!r}）"
+            )
+        current = luma_assertion.luma_from_base64(latest.base64_content, spec.region)
+        baseline = (
+            self.luma_tracker.get(spec.region_key) if spec.is_relative else None
+        )
+        result = luma_assertion.evaluate(spec, current, baseline)
+        # 无论通过与否都更新基准：下一步要比的是"相对刚才这一屏"，
+        # 只在通过时更新会让连续两次变化判错第二次。
+        self.luma_tracker.set(spec.region_key, current)
+        logger.info(
+            "@luma: 区域%s 亮度=%.2f 基准=%s → %s | %s",
+            spec.region_key, current,
+            "无" if baseline is None else "%.2f" % baseline,
+            "PASS" if result.passed else "FAIL", result.explanation,
+        )
+        return result
+
     def _adb_capture(
         self, args: list[str], timeout: int, action: str
     ) -> cmd_assertion.CmdOutput:
@@ -1980,6 +2269,9 @@ class TestRunner:
                     case.id, fingerprint.brand_os, fingerprint.chip, len(selected_steps),
                 )
                 case = replace(case, steps=selected_steps)
+
+        # @luma: 的相对基准按用例隔离：跨用例保留会让"变暗"判到上一条用例的画面上
+        self.luma_tracker.reset()
 
         started_at = datetime.now()
         step_results: list[StepResult] = []

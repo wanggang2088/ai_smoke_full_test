@@ -281,3 +281,80 @@ def test_cli_scans_directory_recursively(tmp_path, capsys):
 def test_cli_handles_missing_path(capsys):
     assert L.main(["/nope/nothing"]) == 0
     assert "跳过不存在的路径" in capsys.readouterr().out
+
+
+# ---------------- 规则 5：断言里禁止用 uiautomator dump ----------------
+#
+# 背景：13 号用例（修改桌面字体颜色）第一版把「弹窗有 4 个选项」「某项被选中」
+# 都写成 `uiautomator dump` + grep 计数。真机是跑过了，但那等于绕开视觉裁判 ——
+# 控件树里有的节点未必真画在屏幕上（能假通过），计数式判据也与界面语义无对应关系。
+# 定为硬规则后用 AI 自然语言断言重写，同样全绿且耗时相当。
+# 这一组测试同时守住"该拦的拦住"和"不该连坐的别拦"（focus / settings 类要放过）。
+
+DUMP_BAD_ASSERTIONS = [
+    # 13 号第一版：数弹窗里的 4 个选项
+    "@adb:shell uiautomator dump /sdcard/_tc.xml >/dev/null 2>&1; "
+    "grep -oE 'text=\"(Auto|White|Black|Custom)\"' /sdcard/_tc.xml | wc -l => eq 4",
+    # 13 号第一版：判某项 selected
+    "@adb:shell uiautomator dump /sdcard/_tc.xml >/dev/null 2>&1; "
+    "grep -oE 'text=\"White\"[^>]*selected=\"true\"' /sdcard/_tc.xml | wc -l => eq 1",
+    # 09 号在用的写法：数桌面上非空 text 节点个数
+    '@adb:shell uiautomator dump /sdcard/_lb.xml >/dev/null 2>&1; '
+    'grep -o "text=\\"[^\\"]" /sdcard/_lb.xml | wc -l => gt 8 within 10',
+    # 大小写与多空格变体也要抓到（别让人靠改写法绕过）
+    "@adb:shell UiAutomator   DUMP /sdcard/a.xml; cat /sdcard/a.xml => contains Foo",
+]
+
+
+@pytest.mark.parametrize("bad", DUMP_BAD_ASSERTIONS)
+def test_uiautomator_dump_assertion_is_flagged(bad):
+    """控件树 dump 类断言必须被拦。"""
+    assert L.RULE_UIAUTOMATOR_DUMP in _rules(bad), f"漏拦: {bad}"
+
+
+@pytest.mark.parametrize("bad", DUMP_BAD_ASSERTIONS)
+def test_uiautomator_dump_issue_tells_how_to_rewrite(bad):
+    """报告要说清改写方向，否则研发只知道"不许用"、不知道换成什么。"""
+    issues = [i for i in L.lint_assertion(bad) if i.rule == L.RULE_UIAUTOMATOR_DUMP]
+    assert len(issues) == 1
+    suggestion = issues[0].suggestion
+    assert "自然语言" in suggestion
+    assert "settings get" in suggestion or "mCurrentFocus" in suggestion
+
+
+@pytest.mark.parametrize("ok", [
+    # 系统状态类：不读控件树，应放过
+    "@adb:shell settings get global xos_launcher_text_color => eq -1 within 10",
+    "@adb:shell dumpsys window | grep mCurrentFocus => contains TrSettingActivity",
+    "@adb:shell dumpsys window | grep mCurrentFocus => contains Color Picker",
+    "@luma:0.05,0.385,0.95,0.418 => darker 20%",
+    # 纯 AI 断言里出现"dump"字样也不该误伤（这里没有 uiautomator dump 组合）
+    "页面中显示 Text Color 一行",
+])
+def test_non_dump_assertions_not_flagged(ok):
+    """@adb:/@luma: 的正常用法与 AI 断言都不能被这条规则连坐。"""
+    assert L.RULE_UIAUTOMATOR_DUMP not in _rules(ok), f"误报: {ok}"
+
+
+def test_dump_assertion_short_circuits_other_rules():
+    """命中 dump 规则时只报这一条：命令文本又长又带逗号，
+    若继续跑 too_long / too_many_parallel 会刷出一堆对研发无用的噪声。"""
+    issues = L.lint_assertion(DUMP_BAD_ASSERTIONS[0])
+    assert {i.rule for i in issues} == {L.RULE_UIAUTOMATOR_DUMP}
+
+
+def test_dump_assertion_is_counted_as_checked():
+    """含 dump 的 @adb: 断言要计入"检查了 N 条" ——
+    否则会出现"有 issue 却说检查了 0 条"的自相矛盾报告。"""
+    report = L.lint_cases([_case([DUMP_BAD_ASSERTIONS[0]], "C1")])
+    assert report.checked == 1
+    assert not report.ok
+
+
+def test_uses_uiautomator_dump_helper():
+    """对外暴露的判定函数（生成端/校验端可直接复用）。"""
+    assert L.uses_uiautomator_dump("@adb:shell uiautomator dump /sdcard/a.xml => exit0")
+    assert L.uses_uiautomator_dump("uiautomator\tdump")
+    assert not L.uses_uiautomator_dump("@adb:shell dumpsys window => contains X")
+    assert not L.uses_uiautomator_dump("")
+    assert not L.uses_uiautomator_dump(None)

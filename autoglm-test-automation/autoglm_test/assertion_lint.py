@@ -21,6 +21,7 @@ import re
 from dataclasses import dataclass, field
 
 from autoglm_test import cmd_assertion
+from autoglm_test import luma_assertion
 
 # ---- 规则阈值（可按需调，改动请同步 用例生成-详细设计.md）----
 # 并列项个数上限：超过即认为一条断言塞了多个校验点
@@ -35,6 +36,20 @@ RULE_TOO_MANY_PARALLEL = "too_many_parallel_items"
 RULE_OPEN_ENUMERATION = "open_enumeration"
 RULE_NEEDS_SCROLL = "needs_scroll"
 RULE_TOO_LONG = "too_long"
+RULE_UIAUTOMATOR_DUMP = "uiautomator_dump_in_assertion"
+
+# 断言里出现控件树 dump（`uiautomator dump` + grep/wc 那一类）。
+# 为什么单独立一条规则、而不是当成普通 @adb: 断言放过：
+#   它把「界面上看到什么」偷换成「控件树 XML 里能 grep 到什么」，等于绕开视觉裁判，
+#   冒烟就不再验证"用户能看到的效果"了 —— 而这正是 AI 视觉冒烟的立身之本。
+#   两个具体坑：
+#   ① 控件树里有的节点未必真的画在屏幕上（被遮挡/透明/零尺寸照样出现在 dump 里），
+#      也就是**能假通过**；
+#   ② 计数式判据（`| wc -l => gt 8`）与界面语义没有对应关系，换机型/换语言即失效，
+#      而且失败时报告只给出一个数字，看的人无从判断到底哪里不对。
+# 界面语义一律交给 AI 视觉断言；确实要读系统状态就用 `settings get` /
+# `dumpsys window | grep mCurrentFocus` 这类**不依赖控件树**的命令。
+_UIAUTOMATOR_DUMP_RE = re.compile(r"uiautomator\s+dump", re.IGNORECASE)
 
 SEVERITY_WARN = "warn"
 
@@ -112,6 +127,11 @@ def _split_parallel_items(text: str) -> list[str]:
     return [seg.strip() for seg in _SEP_RE.split(text) if seg.strip()]
 
 
+def uses_uiautomator_dump(text: str | None) -> bool:
+    """断言里是否出现 `uiautomator dump`（控件树 dump 类判据，本模块禁止）。"""
+    return bool(_UIAUTOMATOR_DUMP_RE.search(str(text or "")))
+
+
 def _strip_quoted(text: str) -> str:
     """去掉引号内的内容再数并列项。
 
@@ -130,16 +150,39 @@ def lint_assertion(
 ) -> list[LintIssue]:
     """检查单条断言，返回发现列表（无问题返回空列表）。
 
-    命令断言（`@adb:` 开头，见 cmd_assertion.py）直接跳过：本模块四条规则全是针对
-    **视觉裁判**的（并列项多/开放列举/需滚动/过长 → 模型判否），命令断言的判据是
-    确定值、不存在假失败，套上来只会产生噪声 —— 一条
+    命令断言（`@adb:` 开头，见 cmd_assertion.py）与亮度断言（`@luma:` 开头，见
+    luma_assertion.py）直接跳过：本模块四条规则全是针对**视觉裁判**的
+    （并列项多/开放列举/需滚动/过长 → 模型判否），这两类断言的判据是确定值、
+    不存在假失败，套上来只会产生噪声 —— 一条
     `@adb:shell dumpsys window | grep mCurrentFocus => contains Launcher` 会被判 too_long，
-    而它恰恰是本模块推荐的改写方向。lint 一旦开始误报，研发就会整体忽略它的输出。
+    `@luma:0.05,0.13,0.95,0.36 => darker 15%` 的区域坐标逗号会被数成 4 个"并列校验点"，
+    而它们恰恰是本模块推荐的改写方向。lint 一旦开始误报，研发就会整体忽略它的输出。
+
+    **唯一例外**：断言里出现 `uiautomator dump` 时不跳过，直接报
+    RULE_UIAUTOMATOR_DUMP —— 那类判据是用控件树 grep 冒充界面判定，
+    属于"写法错误"而非"写法更差"，必须拦（原因见 _UIAUTOMATOR_DUMP_RE 处说明）。
     """
     raw = str(text or "").strip()
     if not raw:
         return []
-    if cmd_assertion.is_cmd_assertion(raw):
+    # 控件树 dump 类断言要拦（见 _UIAUTOMATOR_DUMP_RE 处的说明）。
+    # 这条检查必须放在下面 @adb:/@luma: 的整体跳过**之前**，否则永远命中不到。
+    if uses_uiautomator_dump(raw):
+        return [
+            LintIssue(
+                rule=RULE_UIAUTOMATOR_DUMP,
+                message="断言用 uiautomator dump 读控件树来判定界面，绕开了 AI 视觉判断",
+                suggestion=(
+                    "界面语义改用自然语言断言交给视觉裁判（如「弹出选项列表，共四项」"
+                    "「Text Color 一行右侧显示 White」）；"
+                    "只有系统状态才用 @adb:，且改成不依赖控件树的命令"
+                    "（settings get / dumpsys window | grep mCurrentFocus）"
+                ),
+                case_id=case_id, step_index=step_index,
+                field=field_name, text=raw,
+            )
+        ]
+    if cmd_assertion.is_cmd_assertion(raw) or luma_assertion.is_luma_assertion(raw):
         return []
 
     issues: list[LintIssue] = []
@@ -233,7 +276,13 @@ def lint_case(case: dict) -> list[LintIssue]:
 
 
 def _count_assertions(cases: list) -> int:
-    """统计**实际被检查**的断言条数（命令断言不在本模块检查范围内，不计入）。"""
+    """统计**实际被检查**的断言条数。
+
+    命令断言（`@adb:`）与亮度断言（`@luma:`）不在本模块检查范围内，不计入 ——
+    否则"检查 N 条"会把跳过的也算进去，看报告的人会以为它们也过了体检。
+    **例外**：含 `uiautomator dump` 的 @adb: 断言是被检查的（RULE_UIAUTOMATOR_DUMP），
+    要计入，否则会出现"报告里有 issue、却说检查了 0 条"这种自相矛盾的输出。
+    """
     n = 0
     for case in cases or []:
         if not isinstance(case, dict):
@@ -243,8 +292,16 @@ def _count_assertions(cases: list) -> int:
                 if not isinstance(step, dict):
                     continue
                 assertion = str(step.get("assertion") or "").strip()
-                if assertion and not cmd_assertion.is_cmd_assertion(assertion):
+                if not assertion:
+                    continue
+                if uses_uiautomator_dump(assertion):
                     n += 1
+                    continue
+                if cmd_assertion.is_cmd_assertion(assertion):
+                    continue
+                if luma_assertion.is_luma_assertion(assertion):
+                    continue
+                n += 1
     return n
 
 

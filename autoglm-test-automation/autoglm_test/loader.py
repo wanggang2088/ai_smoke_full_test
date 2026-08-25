@@ -10,6 +10,7 @@ from pathlib import Path
 import yaml
 
 from autoglm_test import cmd_assertion
+from autoglm_test import luma_assertion
 from autoglm_test.exceptions import CaseValidationError, SuiteLoadError
 from autoglm_test.models import (
     PlatformBranch,
@@ -127,6 +128,13 @@ class TestCaseLoader:
                 if problem:
                     errors.append(
                         f"用例 '{case.id}' 的步骤 {i + 1} 命令断言写法不合法: {problem}"
+                    )
+            # 亮度断言（@luma: 开头）同理：加载期就把写错的区域/matcher 拦住
+            elif luma_assertion.is_luma_assertion(step.assertion):
+                problem = luma_assertion.check_syntax(step.assertion or "")
+                if problem:
+                    errors.append(
+                        f"用例 '{case.id}' 的步骤 {i + 1} 亮度断言写法不合法: {problem}"
                     )
 
         # 校验至少有一个 step
@@ -310,6 +318,9 @@ class TestCaseLoader:
             idempotent = raw_step.get("idempotent", False)
             replay_ratio = self._parse_replay_ratio(raw_step.get("replay_ratio"))
             replay_swipe = self._parse_replay_swipe(raw_step.get("replay_swipe"))
+            replay_anchor = self._parse_replay_anchor(
+                raw_step.get("replay_anchor"), replay_ratio, replay_swipe
+            )
 
             steps.append(
                 TestStep(
@@ -321,9 +332,43 @@ class TestCaseLoader:
                     idempotent=bool(idempotent),
                     replay_ratio=replay_ratio,
                     replay_swipe=replay_swipe,
+                    replay_anchor=replay_anchor,
                 )
             )
         return steps
+
+    def _parse_replay_anchor(
+        self,
+        raw,
+        replay_ratio: list[float] | None,
+        replay_swipe: list[float] | None,
+    ) -> str | None:
+        """解析步骤的 ``replay_anchor``（坐标落点校验锚点）。
+
+        形如 ``text=Classic`` / ``id=seekBar``。缺省返回 None（不校验，与既有用例兼容）。
+
+        单独写 ``replay_anchor`` 而没写任何坐标是**无意义配置**，直接报错而不是静默忽略：
+        写的人本意一定是想要校验，静默忽略会让他以为校验生效了。
+        """
+        if raw is None:
+            return None
+        if not isinstance(raw, str) or not raw.strip():
+            raise SuiteLoadError(
+                f"步骤 'replay_anchor' 必须是非空字符串，当前: {raw!r}"
+            )
+        anchor = raw.strip()
+        kind, sep, value = anchor.partition("=")
+        if not sep or kind.strip().lower() not in ("text", "id") or not value.strip():
+            raise SuiteLoadError(
+                "步骤 'replay_anchor' 必须写成 'text=<文案>' 或 'id=<resource-id 后缀>'，"
+                f"当前: {raw!r}"
+            )
+        if replay_ratio is None and replay_swipe is None:
+            raise SuiteLoadError(
+                "步骤 'replay_anchor' 只能与 replay_ratio / replay_swipe 搭配使用"
+                f"（当前步骤两者都没写）: {raw!r}"
+            )
+        return anchor
 
     def _parse_replay_ratio(self, raw) -> list[float] | None:
         """解析步骤的 ``replay_ratio``（A′ 归一化比例坐标）。

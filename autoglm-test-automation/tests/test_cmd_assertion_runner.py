@@ -291,17 +291,26 @@ class TestLoaderValidation:
 class TestAssertionLintSkipsCmdAssertion:
     """命令断言不该被视觉断言的 lint 规则误报。
 
-    lint 的四条规则全是针对视觉裁判的（并列项多/开放列举/需滚动/过长 → 模型判否）。
-    命令断言判据是确定值、不存在假失败，一条
-    `@adb:shell dumpsys window | grep mCurrentFocus => contains Launcher` 有 60+ 字，
+    那四条规则全是针对视觉裁判的（并列项多/开放列举/需滚动/过长 → 模型判否）。
+    命令断言判据是确定值、不存在这类假失败，一条 60+ 字的
+    `@adb:shell settings get global xos_launcher_text_color => eq -14277082 within 10`
     套 too_long 会被判有问题 —— 而它恰恰是 lint 自己推荐的改写方向。
     误报一旦出现，研发就会整体忽略 lint 输出。
+
+    注意这里的样例**不能再用**
+    `@adb:shell dumpsys window | grep mCurrentFocus => contains Launcher`：
+    该写法已被 `window_focus_in_assertion` 规则明令禁止（用窗口焦点冒充页面判定，
+    焦点在前台≠页面渲染正常），本用例断言"无任何 issue"会与那条规则直接冲突。
+    换成 settings get 这类真正的系统状态命令，测试意图不变。
     """
 
     def test_命令断言不报too_long(self):
         from autoglm_test import assertion_lint
 
-        long_cmd = "@adb:shell dumpsys window | grep mCurrentFocus => contains Launcher"
+        long_cmd = (
+            "@adb:shell settings get global xos_launcher_text_color "
+            "=> eq -14277082 within 10"
+        )
         assert len(long_cmd) > assertion_lint.MAX_ASSERTION_CHARS
         assert assertion_lint.lint_assertion(long_cmd) == []
 

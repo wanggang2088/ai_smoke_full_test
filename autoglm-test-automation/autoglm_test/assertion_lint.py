@@ -37,6 +37,20 @@ RULE_OPEN_ENUMERATION = "open_enumeration"
 RULE_NEEDS_SCROLL = "needs_scroll"
 RULE_TOO_LONG = "too_long"
 RULE_UIAUTOMATOR_DUMP = "uiautomator_dump_in_assertion"
+RULE_WINDOW_FOCUS = "window_focus_in_assertion"
+
+# 断言里用窗口焦点判「当前在哪个页面/应用」
+# （`dumpsys window | grep mCurrentFocus => contains XxxActivity` 那一类）。
+# 与 uiautomator dump 同源的问题：把「用户看到了什么页面」偷换成
+# 「系统认为哪个窗口有焦点」，绕开视觉裁判。两个具体危害：
+#   ① **焦点在前台 ≠ 页面渲染正常**：Activity 白屏、内容加载失败、只出了个空壳，
+#      焦点检查照样通过 → 假通过（13 号用例注释里已记过这个教训）；
+#   ② 判据绑死 Activity 类名 / 包名，换品牌或重构类名即失效，
+#      而失败信息只是一串窗口名，看的人无从判断页面到底哪里不对。
+# 页面归属一律用 AI 自然语言断言（「页面标题为 Search Settings」
+# 「已退出设置应用，当前是桌面」）。
+_WINDOW_FOCUS_RE = re.compile(r"mCurrentFocus|mResumedActivity|mFocusedApp",
+                              re.IGNORECASE)
 
 # 断言里出现控件树 dump（`uiautomator dump` + grep/wc 那一类）。
 # 为什么单独立一条规则、而不是当成普通 @adb: 断言放过：
@@ -132,6 +146,11 @@ def uses_uiautomator_dump(text: str | None) -> bool:
     return bool(_UIAUTOMATOR_DUMP_RE.search(str(text or "")))
 
 
+def uses_window_focus(text: str | None) -> bool:
+    """断言里是否用窗口焦点判页面归属（mCurrentFocus 等，本模块禁止）。"""
+    return bool(_WINDOW_FOCUS_RE.search(str(text or "")))
+
+
 def _strip_quoted(text: str) -> str:
     """去掉引号内的内容再数并列项。
 
@@ -158,9 +177,10 @@ def lint_assertion(
     `@luma:0.05,0.13,0.95,0.36 => darker 15%` 的区域坐标逗号会被数成 4 个"并列校验点"，
     而它们恰恰是本模块推荐的改写方向。lint 一旦开始误报，研发就会整体忽略它的输出。
 
-    **唯一例外**：断言里出现 `uiautomator dump` 时不跳过，直接报
-    RULE_UIAUTOMATOR_DUMP —— 那类判据是用控件树 grep 冒充界面判定，
-    属于"写法错误"而非"写法更差"，必须拦（原因见 _UIAUTOMATOR_DUMP_RE 处说明）。
+    **两个例外**（都属于"写法错误"而非"写法更差"，必须拦）：
+      · 断言含 `uiautomator dump` → RULE_UIAUTOMATOR_DUMP（用控件树 grep 冒充界面判定）
+      · 断言含 `mCurrentFocus` 等 → RULE_WINDOW_FOCUS（用窗口焦点冒充页面判定）
+    两者都不跳过，直接报。原因分别见各自正则处的说明。
     """
     raw = str(text or "").strip()
     if not raw:
@@ -175,8 +195,22 @@ def lint_assertion(
                 suggestion=(
                     "界面语义改用自然语言断言交给视觉裁判（如「弹出选项列表，共四项」"
                     "「Text Color 一行右侧显示 White」）；"
-                    "只有系统状态才用 @adb:，且改成不依赖控件树的命令"
-                    "（settings get / dumpsys window | grep mCurrentFocus）"
+                    "只有系统状态才用 @adb:，且改成不依赖界面的命令"
+                    "（settings get / getprop）"
+                ),
+                case_id=case_id, step_index=step_index,
+                field=field_name, text=raw,
+            )
+        ]
+    if uses_window_focus(raw):
+        return [
+            LintIssue(
+                rule=RULE_WINDOW_FOCUS,
+                message="断言用窗口焦点（mCurrentFocus 等）判页面归属，绕开了 AI 视觉判断",
+                suggestion=(
+                    "页面归属改用自然语言断言交给视觉裁判（如「页面标题为 Search Settings」"
+                    "「已退出设置应用，当前是桌面」）—— 焦点在前台不等于页面渲染正常，"
+                    "白屏也会通过；只有系统状态才用 @adb:（settings get / getprop）"
                 ),
                 case_id=case_id, step_index=step_index,
                 field=field_name, text=raw,
@@ -280,8 +314,9 @@ def _count_assertions(cases: list) -> int:
 
     命令断言（`@adb:`）与亮度断言（`@luma:`）不在本模块检查范围内，不计入 ——
     否则"检查 N 条"会把跳过的也算进去，看报告的人会以为它们也过了体检。
-    **例外**：含 `uiautomator dump` 的 @adb: 断言是被检查的（RULE_UIAUTOMATOR_DUMP），
-    要计入，否则会出现"报告里有 issue、却说检查了 0 条"这种自相矛盾的输出。
+    **例外**：含 `uiautomator dump`（RULE_UIAUTOMATOR_DUMP）或窗口焦点
+    （RULE_WINDOW_FOCUS）的 @adb: 断言是被检查的，要计入，否则会出现
+    "报告里有 issue、却说检查了 0 条"这种自相矛盾的输出。
     """
     n = 0
     for case in cases or []:
@@ -294,7 +329,7 @@ def _count_assertions(cases: list) -> int:
                 assertion = str(step.get("assertion") or "").strip()
                 if not assertion:
                     continue
-                if uses_uiautomator_dump(assertion):
+                if uses_uiautomator_dump(assertion) or uses_window_focus(assertion):
                     n += 1
                     continue
                 if cmd_assertion.is_cmd_assertion(assertion):

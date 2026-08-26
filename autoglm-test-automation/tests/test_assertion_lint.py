@@ -358,3 +358,90 @@ def test_uses_uiautomator_dump_helper():
     assert not L.uses_uiautomator_dump("@adb:shell dumpsys window => contains X")
     assert not L.uses_uiautomator_dump("")
     assert not L.uses_uiautomator_dump(None)
+
+
+# ---------------- 规则 6：断言里禁止用窗口焦点判页面归属 ----------------
+#
+# 背景：14 号用例（负一屏 + 全局搜索入口）第一版用
+# `dumpsys window | grep mCurrentFocus => contains ZeroScreen` 判"是否划出负一屏"、
+# 用 `contains globalsearch` 判"是否进了搜索设置页"。真机全绿，但那是把
+# 「用户看到什么页面」换成「系统认为哪个窗口有焦点」——
+#   · 焦点在前台不等于页面渲染正常：白屏 / 内容加载失败照样通过（假通过）；
+#   · 判据绑死 Activity 类名与包名，换品牌或重构即失效。
+# 定为硬规则后改成 AI 自然语言断言（「页面标题为 Search Settings」
+# 「已退出设置应用，当前是桌面」），同样跑通。
+# 这一组测试同时守住"该拦的拦住"和"不该连坐的别拦"（settings get / getprop 要放过）。
+
+FOCUS_BAD_ASSERTIONS = [
+    "@adb:shell dumpsys window | grep mCurrentFocus => contains ZeroScreen within 10",
+    "@adb:shell dumpsys window | grep mCurrentFocus => contains globalsearch within 10",
+    "@adb:shell dumpsys window | grep mCurrentFocus => not_contains TrSettingActivity",
+    "@adb:shell dumpsys window | grep mCurrentFocus => contains Color Picker within 10",
+    # 12 号用过的写法
+    "@adb:shell dumpsys window | grep mCurrentFocus => contains IconStyleSettingActivityV2",
+    # 同类的另两个键名，以及大小写变体（别让人靠换键名绕过）
+    "@adb:shell dumpsys activity activities | grep mResumedActivity => contains Launcher",
+    "@adb:shell dumpsys window | grep mFocusedApp => contains Launcher",
+    "@adb:shell dumpsys window | grep MCURRENTFOCUS => contains Launcher",
+]
+
+
+@pytest.mark.parametrize("bad", FOCUS_BAD_ASSERTIONS)
+def test_window_focus_assertion_is_flagged(bad):
+    """窗口焦点类断言必须被拦。"""
+    assert L.RULE_WINDOW_FOCUS in _rules(bad), f"漏拦: {bad}"
+
+
+@pytest.mark.parametrize("bad", FOCUS_BAD_ASSERTIONS)
+def test_window_focus_issue_tells_how_to_rewrite(bad):
+    """报告要说清改写方向，并点明"焦点在前台≠页面渲染正常"这个真实危害。"""
+    issues = [i for i in L.lint_assertion(bad) if i.rule == L.RULE_WINDOW_FOCUS]
+    assert len(issues) == 1
+    suggestion = issues[0].suggestion
+    assert "自然语言" in suggestion
+    assert "白屏" in suggestion
+
+
+@pytest.mark.parametrize("ok", [
+    # 系统状态类：不判页面归属，应放过
+    "@adb:shell settings get global xos_launcher_text_color => eq -1 within 10",
+    "@adb:shell settings get system tr_global_icon_coloring_mode => eq DEFAULT",
+    "@adb:getprop ro.build.version.release => not_empty",
+    "@luma:0.05,0.385,0.95,0.418 => darker 20%",
+    # AI 断言：这才是本规则推荐的改写方向，绝不能误伤
+    "页面标题为 Search Settings",
+    "已退出设置应用，当前是桌面",
+    "页面仍是常规桌面，可见成排的应用图标网格",
+])
+def test_non_focus_assertions_not_flagged(ok):
+    assert L.RULE_WINDOW_FOCUS not in _rules(ok), f"误报: {ok}"
+
+
+def test_focus_assertion_short_circuits_other_rules():
+    """命中焦点规则时只报这一条，不叠加 too_long 等噪声。"""
+    issues = L.lint_assertion(FOCUS_BAD_ASSERTIONS[0])
+    assert {i.rule for i in issues} == {L.RULE_WINDOW_FOCUS}
+
+
+def test_focus_assertion_is_counted_as_checked():
+    """含焦点判据的 @adb: 断言要计入"检查了 N 条"。"""
+    report = L.lint_cases([_case([FOCUS_BAD_ASSERTIONS[0]], "C1")])
+    assert report.checked == 1
+    assert not report.ok
+
+
+def test_dump_rule_takes_precedence_over_focus_rule():
+    """两条规则的判定互不干扰：dump 类断言只报 dump，不会被焦点规则连带。"""
+    dump_only = DUMP_BAD_ASSERTIONS[0]
+    assert {i.rule for i in L.lint_assertion(dump_only)} == {L.RULE_UIAUTOMATOR_DUMP}
+
+
+def test_uses_window_focus_helper():
+    """对外暴露的判定函数（生成端/校验端可直接复用）。"""
+    assert L.uses_window_focus("dumpsys window | grep mCurrentFocus")
+    assert L.uses_window_focus("grep mResumedActivity")
+    assert L.uses_window_focus("grep mFocusedApp")
+    assert not L.uses_window_focus("@adb:shell settings get global foo => eq 1")
+    assert not L.uses_window_focus("页面标题为 Search Settings")
+    assert not L.uses_window_focus("")
+    assert not L.uses_window_focus(None)

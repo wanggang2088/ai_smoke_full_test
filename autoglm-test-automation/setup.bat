@@ -1,98 +1,114 @@
 @echo off
 chcp 936 >nul
 echo ============================================================
-echo   AutoGLM Ã°ï¿½Ì²ï¿½ï¿½Ô¿ï¿½ï¿½ - Ò»ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Å±ï¿½ (Windows)
+echo   AutoGLM Ã°ÑÌ²âÊÔ¿ò¼Ü - Ò»¼ü²¿Êð½Å±¾ (Windows)
 echo ============================================================
 echo.
 
-:: ï¿½ï¿½ï¿½ Python
-echo [1/6] ï¿½ï¿½ï¿½ Python ï¿½ï¿½ï¿½ï¿½...
+:: ¼ì²é Python
+echo [1/6] ¼ì²é Python »·¾³...
 py --version >nul 2>&1
 if errorlevel 1 (
-    echo   [X] Î´ï¿½Òµï¿½ Pythonï¿½ï¿½ï¿½ï¿½ï¿½È°ï¿½×° Python 3.11+
-    echo   ï¿½ï¿½ï¿½Øµï¿½Ö·: https://www.python.org/downloads/
+    echo   [X] Î´ÕÒµ½ Python£¬ÇëÏÈ°²×° Python 3.11+
+    echo   ÏÂÔØµØÖ·: https://www.python.org/downloads/
     pause
     exit /b 1
 )
 for /f "tokens=2" %%i in ('py --version 2^>^&1') do echo   [OK] Python %%i
 
-:: ï¿½ï¿½ï¿½ ADB
-echo [2/6] ï¿½ï¿½ï¿½ ADB ï¿½ï¿½ï¿½ï¿½...
+:: ¼ì²é ADB
+echo [2/6] ¼ì²é ADB »·¾³...
 adb version >nul 2>&1
 if errorlevel 1 (
-    echo   [X] Î´ï¿½Òµï¿½ ADBï¿½ï¿½ï¿½ï¿½ï¿½È°ï¿½×° Android Platform Tools
-    echo   ï¿½ï¿½ï¿½Øµï¿½Ö·: https://developer.android.com/tools/releases/platform-tools
+    echo   [X] Î´ÕÒµ½ ADB£¬ÇëÏÈ°²×° Android Platform Tools
+    echo   ÏÂÔØµØÖ·: https://developer.android.com/tools/releases/platform-tools
     pause
     exit /b 1
 )
-echo   [OK] ADB ï¿½Ñ°ï¿½×°
+echo   [OK] ADB ÒÑ°²×°
 
-:: ï¿½ï¿½ï¿½ï¿½è±¸ï¿½ï¿½ï¿½ï¿½
+:: ¼ì²éÉè±¸Á¬½Ó
 adb devices | findstr "device$" >nul 2>&1
 if errorlevel 1 (
-    echo   [!] Î´ï¿½ï¿½âµ½ Android ï¿½è±¸ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ USB ï¿½ï¿½ï¿½ï¿½ï¿½Ö»ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ USB ï¿½ï¿½ï¿½ï¿½
+    echo   [!] Î´¼ì²âµ½ Android Éè±¸£¬ÇëÓÃ USB Á¬½ÓÊÖ»ú²¢¿ªÆô USB µ÷ÊÔ
 ) else (
-    echo   [OK] ï¿½Ñ¼ï¿½âµ½ Android ï¿½è±¸
+    echo   [OK] ÒÑ¼ì²âµ½ Android Éè±¸
 )
 
-:: ï¿½ï¿½ï¿½ ffmpegï¿½ï¿½Â¼ï¿½ï¿½ï¿½Ã£ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½
-echo [3/6] ï¿½ï¿½ï¿½ ffmpegï¿½ï¿½Â¼ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ñ¡ï¿½ï¿½...
+:: ¼ì²é ffmpeg£¨Â¼ÆÁÓÃ£¬ÈíÒÀÀµ£©
+echo [3/6] ¼ì²é ffmpeg£¨Â¼ÆÁ£¬¿ÉÑ¡£©...
 ffmpeg -version >nul 2>&1
 if errorlevel 1 (
-    echo   [!] Î´ï¿½Òµï¿½ ffmpegï¿½ï¿½ï¿½ï¿½Ó°ï¿½ï¿½Ê§ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Â¼ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ã°ï¿½ï¿½Ö´ï¿½Ð£ï¿½
-    echo   ï¿½ï¿½ï¿½Øµï¿½Ö·: https://www.gyan.dev/ffmpeg/builds/  ï¿½ï¿½Ñ¹ï¿½ï¿½ï¿½ bin Ä¿Â¼ï¿½ï¿½ï¿½ï¿½ PATH
+    echo   [!] Î´ÕÒµ½ ffmpeg£¨½öÓ°ÏìÊ§°ÜÓÃÀýÂ¼ÆÁ£¬²»×èÈûÃ°ÑÌÖ´ÐÐ£©
+    echo   ÏÂÔØµØÖ·: https://www.gyan.dev/ffmpeg/builds/  ½âÑ¹ºó°Ñ bin Ä¿Â¼¼ÓÈë PATH
 ) else (
-    echo   [OK] ffmpeg ï¿½Ñ°ï¿½×°
+    echo   [OK] ffmpeg ÒÑ°²×°
 )
 
-:: ï¿½ï¿½×° Open-AutoGLMï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Í¬ï¿½ï¿½ ..\Open-AutoGLMï¿½ï¿½
-echo [4/6] ï¿½ï¿½×° Open-AutoGLMï¿½ï¿½ï¿½×²ï¿½ Agent ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½...
+:: °²×° Open-AutoGLM£¨ÒÑËæ·ÖÏí°ü´òÈëÍ¬¼¶ ..\Open-AutoGLM£©
+echo [4/6] °²×° Open-AutoGLM£¨µ×²ã Agent ÄÜÁ¦£©...
 if exist "..\Open-AutoGLM\setup.py" (
     py -m pip install -e "..\Open-AutoGLM" -q
-    echo   [OK] Open-AutoGLM ï¿½ï¿½×°ï¿½ï¿½ï¿½
+    if errorlevel 1 goto :fail_pip_autoglm
+    echo   [OK] Open-AutoGLM °²×°Íê³É
 ) else (
-    echo   [!] Î´ï¿½Òµï¿½ Open-AutoGLM Ä¿Â¼ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ó°ï¿½ï¿½ï¿½ï¿½ï¿½Ö´ï¿½Ð£ï¿½ï¿½ï¿½Ó°ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½É£ï¿½
+    echo   [!] Î´ÕÒµ½ Open-AutoGLM Ä¿Â¼£¬Ìø¹ý£¨½öÓ°ÏìÕæ»úÖ´ÐÐ£¬²»Ó°ÏìÓÃÀýÉú³É£©
 )
 
-:: ï¿½ï¿½×°ï¿½ï¿½ï¿½Ô¿ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½
-echo [5/6] ï¿½ï¿½×°ï¿½ï¿½ï¿½Ô¿ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½...
+:: °²×°²âÊÔ¿ò¼ÜÒÀÀµ
+echo [5/6] °²×°²âÊÔ¿ò¼ÜÒÀÀµ...
 py -m pip install -r requirements.txt -q
-echo   [OK] ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½×°ï¿½ï¿½ï¿½
+if errorlevel 1 goto :fail_pip_requirements
+echo   [OK] ÒÀÀµ°²×°Íê³É
 
-:: ï¿½ï¿½ï¿½ï¿½ API Keyï¿½ï¿½ï¿½È±ï¿½ï¿½ï¿½ .envï¿½ï¿½ï¿½Ù½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ë²¢ setx ï¿½ï¿½ï¿½Ã»ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½
-echo [6/6] ï¿½ï¿½ï¿½ï¿½ API Key...
+:: ÅäÖÃ API Key£¨ÏÈ±¸ºÃ .env£¬ÔÙ½»»¥ÊäÈë²¢ setx µ½ÓÃ»§»·¾³±äÁ¿£©
+echo [6/6] ÅäÖÃ API Key...
 if not exist ".env" (
     if exist ".env.example" (
         copy .env.example .env >nul
-        echo   [OK] ï¿½Ñ´ï¿½ï¿½ï¿½ .env ï¿½Ä¼ï¿½ï¿½ï¿½ï¿½ï¿½à¼­ï¿½ï¿½ï¿½ï¿½ API Key
-        echo   ï¿½Ä¼ï¿½Î»ï¿½ï¿½: %cd%\.env
-        echo   ï¿½ï¿½ï¿½ï¿½ BigModel API Key ï¿½ï¿½ï¿½ï¿½: https://open.bigmodel.cn/
+        echo   [OK] ÒÑ´´½¨ .env ÎÄ¼þ£¬Çë±à¼­ÌîÈë API Key
+        echo   ÎÄ¼þÎ»ÖÃ: %cd%\.env
+        echo   ÖÇÆ× BigModel API Key ÉêÇë: https://open.bigmodel.cn/
     ) else (
         echo AUTOGLM_API_KEY=your-api-key-here> .env
-        echo   [OK] ï¿½Ñ´ï¿½ï¿½ï¿½ .env ï¿½Ä¼ï¿½ï¿½ï¿½ï¿½ï¿½à¼­ï¿½ï¿½ï¿½ï¿½ API Key
+        echo   [OK] ÒÑ´´½¨ .env ÎÄ¼þ£¬Çë±à¼­ÌîÈë API Key
     )
 ) else (
-    echo   [OK] .env ï¿½Ä¼ï¿½ï¿½Ñ´ï¿½ï¿½ï¿½
+    echo   [OK] .env ÎÄ¼þÒÑ´æÔÚ
 )
 set "APIKEY="
-set /p "APIKEY=  ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ BigModel API Keyï¿½ï¿½Ö±ï¿½Ó»Ø³ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ôºï¿½ï¿½ï¿½ï¿½ï¿½Ð´ï¿½ï¿½ .envï¿½ï¿½: "
+set /p "APIKEY=  ÇëÊäÈëÖÇÆ× BigModel API Key£¨Ö±½Ó»Ø³µÌø¹ý£¬ÉÔºó×ÔÐÐÐ´Èë .env£©: "
 if defined APIKEY (
     setx AUTOGLM_API_KEY "%APIKEY%" >nul
     set "AUTOGLM_API_KEY=%APIKEY%"
-    echo   [OK] ï¿½ï¿½Ð´ï¿½ï¿½ï¿½Ã»ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ AUTOGLM_API_KEYï¿½ï¿½ï¿½Â¿ï¿½ï¿½Õ¶ï¿½ï¿½ï¿½Ð§ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ö´ï¿½Ð¶ï¿½ï¿½Ë±ï¿½ï¿½ï¿½ï¿½ï¿½
+    echo   [OK] ÒÑÐ´ÈëÓÃ»§»·¾³±äÁ¿ AUTOGLM_API_KEY£¨ÐÂ¿ªÖÕ¶ËÉúÐ§£»²å¼þÕæ»úÖ´ÐÐ¶Á´Ë±äÁ¿£©
 ) else (
-    echo   [!] Î´ï¿½ï¿½ï¿½ë£»ï¿½ï¿½ï¿½ï¿½ï¿½Ð±à¼­ .env ï¿½ï¿½ï¿½Ö¶ï¿½Ö´ï¿½Ð£ï¿½setx AUTOGLM_API_KEY "ï¿½ï¿½ï¿½key"
+    echo   [!] Î´ÊäÈë£»Çë×ÔÐÐ±à¼­ .env »òÊÖ¶¯Ö´ÐÐ£ºsetx AUTOGLM_API_KEY "ÄãµÄkey"
 )
 
 echo.
 echo ============================================================
-echo   ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½É£ï¿½
+echo   ²¿ÊðÍê³É£¡
 echo ============================================================
 echo.
-echo   ï¿½ï¿½Ò»ï¿½ï¿½ï¿½ï¿½
-echo   1. ï¿½à¼­ .env ï¿½Ä¼ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ BigModel API Keyï¿½ï¿½Ä¿Ç°ï¿½ï¿½Ñ£ï¿½
-echo   2. ï¿½ï¿½ USB ï¿½ï¿½ï¿½ï¿½ Android ï¿½Ö»ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ USB ï¿½ï¿½ï¿½ï¿½
-echo   3. ï¿½ï¿½ï¿½Ð²ï¿½ï¿½Ô£ï¿½py -m autoglm_test run test_cases/example_suite.yaml
+echo   ÏÂÒ»²½£º
+echo   1. ±à¼­ .env ÎÄ¼þ£¬ÌîÈëÖÇÆ× BigModel API Key£¨Ä¿Ç°Ãâ·Ñ£©
+echo   2. ÓÃ USB Á¬½Ó Android ÊÖ»ú£¬¿ªÆô USB µ÷ÊÔ
+echo   3. ÔËÐÐ²âÊÔ£ºpy -m autoglm_test run test_cases/example_suite.yaml
 echo.
 pause
 exit /b 0
+
+:fail_pip_autoglm
+echo   [X] Open-AutoGLM °²×°Ê§°Ü£ºpip ·µ»Ø·Ç 0£¬Çë¿´ÉÏÃæ pip µÄ±¨´í
+goto :fail_pip_common
+
+:fail_pip_requirements
+echo   [X] ÒÀÀµ°²×°Ê§°Ü£ºpip ·µ»Ø·Ç 0£¬Çë¿´ÉÏÃæ pip µÄ±¨´í
+goto :fail_pip_common
+
+:fail_pip_common
+echo   ³£¼ûÔ­Òò£ºÍøÂç»ò´úÀí²»Í¨¡¢pip Ô´²»¿ÉÓÃ¡¢°²×°¹ý³Ì±» Ctrl+C ÖÐ¶Ï
+echo   ´¦ÀíºóÖØÐÂÔËÐÐ±¾½Å±¾
+pause
+exit /b 1

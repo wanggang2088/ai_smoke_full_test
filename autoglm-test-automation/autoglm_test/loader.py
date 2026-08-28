@@ -117,7 +117,10 @@ class TestCaseLoader:
             )
 
         # 校验 steps 中的 action
-        all_steps = case.setup + case.steps + case.teardown
+        # precondition 一并纳入：它同样在真机上执行，写错（空 action / 命令断言语法错）
+        # 的代价更高 —— 前置门本身报错会让整条用例被判 skipped，看着像"条件不成立"，
+        # 实际是用例写错了，加载期不拦住会很难查。
+        all_steps = case.precondition + case.setup + case.steps + case.teardown
         for i, step in enumerate(all_steps):
             if not step.action or not step.action.strip():
                 errors.append(f"用例 '{case.id}' 的步骤 {i + 1} action 不能为空")
@@ -243,6 +246,17 @@ class TestCaseLoader:
         setup = self._parse_steps(raw.get("setup", []))
         teardown = self._parse_steps(raw.get("teardown", []))
 
+        # ---- 前置门（可选；缺省 [] 时行为与既有完全一致）----
+        # 与 setup 刻意分开的唯一理由是失败语义：precondition 失败判 SKIPPED，
+        # setup 失败判 ERROR（会被上层归成 platform_failure）。详见 models.TestCase。
+        # **不给它补 @adb:home 兜底**：它是"该不该跑"的判定，不是准备动作。
+        raw_precondition = raw.get("precondition", [])
+        if not isinstance(raw_precondition, list):
+            raise SuiteLoadError(
+                f"用例 '{case_id}' 的 'precondition' 必须是列表"
+            )
+        precondition = self._parse_steps(raw_precondition)
+
         # 框架层兜底：YAML 未写 setup 时自动补一步"回桌面"（项目规则 §6 起点归位）。
         # 为什么在 loader 而不是只靠生成期：存量已入库的 cases.yaml 大量没有 setup，
         # 不归位就会从上一条用例残留的界面开始执行 → 点空 / 断言判否的假失败。
@@ -293,6 +307,7 @@ class TestCaseLoader:
             timeout=int(timeout),
             setup=setup,
             teardown=teardown,
+            precondition=precondition,
             platform_branches=platform_branches,
             default_branch=default_branch,
             exec_mode=exec_mode,

@@ -113,6 +113,10 @@ class TestReporter:
             "duration": case_result.duration,
             "started_at": case_result.started_at,
             "finished_at": case_result.finished_at,
+            # 跳过原因（仅 skipped 时非空）：前置门不满足会成批产生 skipped，
+            # 报告里必须能看出是"条件不成立"还是"框架没跑起来"。
+            # 恒定输出该键（空串而非省略），插件/平台侧解析时不必判键是否存在。
+            "skip_reason": getattr(case_result, "skip_reason", "") or "",
             "step_results": [
                 TestReporter._step_result_to_dict(sr)
                 for sr in case_result.step_results

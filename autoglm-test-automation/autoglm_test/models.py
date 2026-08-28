@@ -135,6 +135,22 @@ class TestCase:
     # 与 smoke_approved 是不同维度：后者是"内容评审过了"，本字段是"运行时可信度够不够"。
     # runner 不读此字段（执行行为完全不受影响），只由上层（插件/门禁）决定结果怎么用。
     gate_stage: str = "shadow"
+    # ---- 前置门（可选，缺省 [] 时行为与既有完全一致）----
+    # "这条用例在当前设备上该不该跑"的判定步骤，**不满足则该用例判 SKIPPED**。
+    #
+    # 与 setup 的区别就是失败语义，这是它存在的全部理由：
+    #   setup        失败 → CaseStatus.ERROR → 上层归成 platform_failure → status=manual（待人工复核）
+    #   precondition 失败 → CaseStatus.SKIPPED → 不算失败、不拦门禁、不进有效验证率
+    #
+    # 典型用法：某市场 / 某形态 / 某分支才跑的用例，如
+    #   precondition:
+    #   - action: '@adb:shell m=$(getprop ro.tran.sw.market); [ "$m" = "op" ]'
+    #     timeout: 15
+    # 非 OP 市场的机器上这条命令退出码非 0，该用例记 skipped —— 那是正常分支，
+    # 不该被记成"平台有问题、需人工复核"，否则每轮冒烟都在制造噪音。
+    #
+    # 执行时机在 setup **之前**：条件都不成立，归位/授权这些准备动作没必要做。
+    precondition: list[TestStep] = field(default_factory=list)
 
 
 @dataclass
@@ -204,6 +220,10 @@ class CaseResult:
     duration: float
     started_at: datetime | None = None
     finished_at: datetime | None = None
+    # 跳过原因（仅 status=SKIPPED 时非空）。
+    # **必须有这个字段**：前置门不满足会产生成批的 skipped（如"非 OP 市场 11 条全跳"），
+    # 报告里只显示 skipped 数字的话，研发看不出是"条件不成立"还是"框架没跑起来"。
+    skip_reason: str = ""
 
 
 @dataclass

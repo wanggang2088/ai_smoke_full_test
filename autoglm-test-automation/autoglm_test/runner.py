@@ -340,6 +340,26 @@ _SWIPE_UP_HOME_DURATION_MS = 200
 # 手势动画+Launcher 重绘的稳定等待(秒)
 _SWIPE_UP_HOME_SETTLE_SEC = 1.5
 
+# 文本输入：@adb:text <内容>
+# 向**当前已聚焦**的输入框注入文本。前一步需先点开/聚焦输入框(可用 replay_ratio 锁坐标)。
+#
+# 为什么需要直通：搜索类步骤交给 AI 视觉 Agent 时,它要先认出输入框、再决定 Type 内容,
+# 一次交互至少烧掉一轮推理(实测 4~8s);而"往聚焦框里打一串固定文字"是完全确定的操作,
+# 没有任何需要视觉判断的地方。Launcher 小部件面板搜索、应用搜索等场景都用得上。
+#
+# 三个刻意的限制(都是为了避免**静默失败** —— 打不进去但不报错,最难排查):
+#   1) 只收 ASCII：Android 原生 `input text` 走的是 KeyCharacterMap,打不了中文等
+#      多字节字符(会静默输入空串)。需要中文请装 ADBKeyboard 或退回 AI 自然语言步骤。
+#   2) 拒绝单引号：内容会用单引号包给设备端 shell,内含单引号会破坏引号配对。
+#   3) 空格转 `%s`：`input text` 的既定约定(AOSP Input.java 把 %s 还原成空格);
+#      不转的话 adb 拼命令时空格会把内容截断成多个参数,只有第一段被输入。
+_ADB_TEXT_KEYS = {"text", "input_text", "type"}
+# 输入后等输入法/结果列表刷新的稳定时间(毫秒)。搜索框联动结果列表需要一点时间,
+# 立刻截图会拍到还没刷新的旧列表。用毫秒+_env_int 而非秒+_env_float：
+# _env_float 只接受 (0,1) 开区间,拿它兜 1.5s 这类值会让环境变量覆盖被静默拒掉。
+# 可用 AUTOGLM_INPUT_TEXT_SETTLE_MS 覆盖。
+_INPUT_TEXT_SETTLE_MS = 1500
+
 # 长按时长(毫秒),需明显大于系统长按阈值(通常 ~400ms)
 _EDIT_MODE_LONGPRESS_MS = 800
 # 固定/回退落点的纵向位置占屏幕高度比例(顶部空白带,避开应用图标)
@@ -1399,12 +1419,14 @@ class TestRunner:
     def _run_adb_shortcut(self, action: str, timeout: int) -> int:
         """处理 @adb: 开头的快捷指令，跳过 PhoneAgent。
 
-        支持六类:
+        支持以下几类:
           - keyevent : @adb:home / @adb:back / @adb:recent / @adb:volume_*
           - shell 序列(屏幕旋转等物理操作): @adb:rotate_landscape / @adb:rotate_portrait / @adb:rotate_auto
           - 整机重启: @adb:reboot
           - 桌面编辑模式: @adb:edit_mode
+          - 手势导航上滑回桌面: @adb:swipe_up_home
           - 清引导弹窗: @adb:dismiss_popups
+          - 文本输入(往已聚焦的输入框打字): @adb:text <内容>
           - 文件传输: @adb:push <local_path> <remote_path> / @adb:pull <remote_path> <local_path>
           - 自定义 shell: @adb:shell <command>
 
@@ -1470,6 +1492,15 @@ class TestRunner:
             self._swipe_up_home(adb_timeout, action)
             return 0
 
+        # 4.7) 文本输入类：@adb:text <内容>（往当前聚焦的输入框打字）
+        # 用 split 取首个 token 判断，裸写 `@adb:text` 会走到 _input_text 里
+        # 报「缺少参数」，而不是掉到末尾报「未支持的指令」误导排查方向。
+        if raw_key.split(None, 1)[0] in _ADB_TEXT_KEYS:
+            parts = raw.split(None, 1)
+            content = parts[1].strip() if len(parts) > 1 else ""
+            self._input_text(content, adb_timeout, action)
+            return 0
+
         # 5) 文件传输类：@adb:push <local> <remote> / @adb:pull <remote> <local>
         # 带参数的指令漏写参数：给出「缺参数」而不是「未支持的指令」。
         # raw 已 strip 过，所以 "shell"/"push"/"pull" 后不可能残留空格，
@@ -1510,6 +1541,40 @@ class TestRunner:
             return 0
 
         raise ValueError(f"未支持的 @adb 指令: {action!r}")
+
+    def _input_text(self, content: str, timeout: int, action: str) -> None:
+        """往当前聚焦的输入框注入文本（`adb shell input text`，不走大模型）。
+
+        调用前必须已有输入框处于聚焦态（前一步点开搜索框等）。本方法不做聚焦，
+        也无法判断有没有聚焦 —— 没聚焦时 `input text` 会把字符当按键丢给当前
+        窗口，通常什么也不发生，所以**下一步的断言是唯一的兜底**，用例里别省。
+
+        限制与转义规则详见模块顶部 `_ADB_TEXT_KEYS` 处的说明。
+        """
+        if not content:
+            raise ValueError(
+                f"@adb:text 缺少参数: {action!r}（用法 @adb:text <要输入的内容>）"
+            )
+        if not content.isascii():
+            raise ValueError(
+                f"@adb:text 只支持 ASCII 文本，当前内容含非 ASCII 字符: {content!r}"
+                "（Android 原生 input text 打不了中文等多字节字符且不报错，"
+                "需要中文请改用 ADBKeyboard，或把这步退回 AI 自然语言步骤）"
+            )
+        if "'" in content:
+            raise ValueError(
+                f"@adb:text 内容不能包含单引号: {content!r}"
+                "（内容会用单引号包给设备端 shell，内含单引号会破坏引号配对）"
+            )
+
+        # 空格转 %s：`input text` 的既定约定，不转会被 adb 拼命令时截断
+        payload = content.replace(" ", "%s")
+        self._adb_run(
+            ["shell", "input", "text", f"'{payload}'"], timeout, action,
+        )
+        logger.info("@adb:text 已输入 %d 个字符: %r", len(content), content)
+        settle_ms = _env_int("AUTOGLM_INPUT_TEXT_SETTLE_MS", _INPUT_TEXT_SETTLE_MS)
+        time.sleep(settle_ms / 1000)
 
     def _enter_edit_mode(self, timeout: int, action: str) -> None:
         """长按桌面空白处进入编辑模式（动态适配分辨率，自动避开控件）。
@@ -2178,6 +2243,44 @@ class TestRunner:
         logger.info("用例 %s 的 setup 步骤全部通过", case.id)
         return True, step_results
 
+    def _run_precondition(self, case: TestCase) -> tuple[bool, list[StepResult], str]:
+        """执行用例级前置门（precondition）。
+
+        Returns:
+            (True, step_results, "")           条件全部成立，用例照常执行；
+            (False, step_results, skip_reason) 任一条不成立，调用方判该用例 SKIPPED。
+
+        **与 _run_setup 唯一的区别是失败语义**：这里返回 False 时用例记 SKIPPED
+        （正常分支，不算失败、不拦门禁、不进有效验证率），而 setup 失败记 ERROR
+        （会被上层归成 platform_failure → status=manual 待人工复核）。
+        典型场景是"某市场/某形态才跑"的用例，见 models.TestCase.precondition。
+
+        **已知的粗糙点**：`@adb:shell` 判假与 adb 真的挂了，在 `_adb_run` 里都是
+        `CalledProcessError` → RuntimeError → 该步 ERROR，runner 区分不了。
+        所以这里一律判 SKIPPED，代价是设备异常有可能被记成"条件不成立"。
+        设备侧另有 device_readiness 只读预检与 device_lost 兜底，风险可控；
+        真要区分得让前置门表达成"命令必须成功执行且输出匹配"的形式，那是另一个话题。
+        """
+        step_results: list[StepResult] = []
+        for index, step in enumerate(case.precondition, start=1):
+            result = self._execute_step(step, exec_mode=case.exec_mode)
+            step_results.append(result)
+            if result.status != StepStatus.PASSED:
+                reason = (
+                    f"前置条件不满足（第 {index}/{len(case.precondition)} 条）: "
+                    f"{step.action}"
+                )
+                detail = (result.error_message or "").strip()
+                if detail:
+                    reason = f"{reason} —— {detail}"
+                logger.info("用例 %s 跳过：%s", case.id, reason)
+                return False, step_results, reason
+        if case.precondition:
+            logger.info(
+                "用例 %s 的前置门全部成立（%d 条）", case.id, len(case.precondition)
+            )
+        return True, step_results, ""
+
     def _run_teardown(self, case: TestCase) -> None:
         """执行用例级 teardown 步骤。无论结果如何都会执行完所有步骤。
 
@@ -2289,6 +2392,21 @@ class TestRunner:
             if getattr(self.config, "case_home_reset", True):
                 self._reset_to_home(skip_home=self._setup_starts_with_home(case))
 
+            # 0.5 前置门：判"这条用例在当前设备上该不该跑"，不成立 → SKIPPED。
+            #     放在 setup 之前 —— 条件都不成立，归位/授权这些准备动作没必要做。
+            #     缺省 precondition 为空时这里是空转，行为与既有完全一致。
+            pre_passed, pre_results, skip_reason = self._run_precondition(case)
+            if not pre_passed:
+                return CaseResult(
+                    case=case,
+                    status=CaseStatus.SKIPPED,
+                    step_results=pre_results,
+                    duration=(datetime.now() - started_at).total_seconds(),
+                    started_at=started_at,
+                    finished_at=datetime.now(),
+                    skip_reason=skip_reason,
+                )
+
             # 1. 执行用例级 setup
             # 带回 setup 步骤结果：失败时报告里要能看到是哪一步、报了什么错
             setup_passed, setup_results = self._run_setup(case)
@@ -2296,7 +2414,9 @@ class TestRunner:
                 return CaseResult(
                     case=case,
                     status=CaseStatus.ERROR,
-                    step_results=setup_results,
+                    # 前置门的步骤结果一并带上：报告里要能看到"门是过了的"，
+                    # 否则 setup 失败时看不出前置判断到底有没有执行
+                    step_results=pre_results + setup_results,
                     duration=(datetime.now() - started_at).total_seconds(),
                     started_at=started_at,
                     finished_at=datetime.now(),

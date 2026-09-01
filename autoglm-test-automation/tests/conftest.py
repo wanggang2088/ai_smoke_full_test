@@ -2,6 +2,23 @@
 
 import pytest
 
+
+def pytest_configure(config):
+    """注册自定义 marker，避免 PytestUnknownMarkWarning。
+
+    这两个 marker 供 test_runner.py 的 _no_real_device_io fixture 使用：
+    该 fixture 默认挡掉"会碰真实设备"的行为（录屏子进程、用例前归位、真实 sleep），
+    少数测试需要保留其中某项才能验到自己的目标，用 marker 按需退出。
+    """
+    config.addinivalue_line(
+        "markers",
+        "real_sleep: 保留真实 time.sleep（超时类测试靠它撑过 timeout 触发超时分支）",
+    )
+    config.addinivalue_line(
+        "markers",
+        "real_home_reset: 保留 case_home_reset 默认开启（要验归位确实被调用）",
+    )
+
 from autoglm_test.models import (
     Priority,
     StepStatus,

@@ -208,10 +208,16 @@ _SECRETS_RE = re.compile(r"\$\{SECRETS\.([^.\}\s]+)\.([^\}\s]+)\}")
 #   （373s / 293s，最后判 error），而截图显示始终停在桌面、压根没进多任务。
 #   KEYCODE_APP_SWITCH 是系统级的 recent 键事件，与导航模式（手势/三键）无关，
 #   确定性地打开多任务界面。
+# @adb:wakeup —— 唤醒屏幕。**刻意用 KEYCODE_WAKEUP(224) 而不是 KEYCODE_POWER(26)**：
+#   POWER 是开关语义，屏幕本来亮着时按它会把屏幕**关掉**，正好制造出想避免的黑屏；
+#   WAKEUP 是幂等的"唤醒"，已亮屏时无副作用。用例里凡需确保亮屏一律用它。
+#   实测背景见 TestRunner._wake_and_unlock 的 docstring（一条 AOD 用例熄屏后
+#   连带 4 条用例黑屏/超时）。
 _ADB_KEYEVENT_MAP = {
     "home": "KEYCODE_HOME",
     "back": "KEYCODE_BACK",
     "recent": "KEYCODE_APP_SWITCH",
+    "wakeup": "KEYCODE_WAKEUP",
     "volume_up": "KEYCODE_VOLUME_UP",
     "volume_down": "KEYCODE_VOLUME_DOWN",
     "volume_mute": "KEYCODE_VOLUME_MUTE",
@@ -1520,6 +1526,7 @@ class TestRunner:
             if len(parts) != 2:
                 raise ValueError(f"@adb:push 格式错误，应为 '@adb:push <local> <remote>': {action!r}")
             local_path, remote_path = parts
+            local_path = self._resolve_local_path(local_path, action)
             self._adb_run(["push", local_path, remote_path], adb_timeout, action)
             return 0
 
@@ -1528,6 +1535,9 @@ class TestRunner:
             if len(parts) != 2:
                 raise ValueError(f"@adb:pull 格式错误，应为 '@adb:pull <remote> <local>': {action!r}")
             remote_path, local_path = parts
+            # pull 的本地侧是**目标**路径。基准同样要对齐套件目录，否则产物会落到
+            # 进程 CWD（Agent 工作区）而不是用例旁边，研发按用例路径去找会找不到。
+            local_path = self._resolve_local_path(local_path, action)
             self._adb_run(["pull", remote_path, local_path], adb_timeout, action)
             return 0
 
@@ -1541,6 +1551,59 @@ class TestRunner:
             return 0
 
         raise ValueError(f"未支持的 @adb 指令: {action!r}")
+
+    def _resolve_local_path(self, local_path: str, action: str) -> str:
+        """把 @adb:push/pull 的**本地侧**相对路径按套件目录解析成绝对路径。
+
+        为什么必须做这层解析（实测踩过）：原实现把 local_path 原样透传给 adb，
+        于是相对路径的基准是**进程 CWD**。用例里写 `smoke/xxx.mp4` 时：
+          - 研发的心智模型是"相对我这份 cases.yaml 所在目录"；
+          - 实际却相对执行器的工作目录 —— 插件跑在 Agent 的 working_directory 下，
+            与用例目录毫无关系，于是报
+                adb: error: cannot stat 'smoke/xxx.mp4': No such file or directory
+            而文件明明就在用例旁边（`base/smoke/smoke_brightness_sample.mp4` 实测
+            84KB 确实存在）。这个错误信息指向"文件缺失"，会把人带到"素材没同步到
+            NAS"的错方向上查，实际是路径基准错了。
+
+        基准选 ``self._suite_dir``（run_suite 里设为套件文件所在目录），与
+        ``@case:`` 变量替换查 credentials.yaml 的基准一致 —— 同一份用例里
+        两种相对路径不该有两套基准。
+
+        **绝对路径原样返回**：用例显式写死绝对路径时不该被改写（少数场景要引用
+        机器上的固定素材）。Windows 盘符路径（``D:\\x``）与 POSIX ``/x`` 都算绝对。
+
+        **刻意不校验文件是否存在**：
+          - push 的源文件不存在时 adb 自己会报 `cannot stat`，信息已经够用，
+            真正缺的是"到底在哪儿找的"—— 那个由本方法解析出绝对路径来回答；
+          - pull 的本地侧是尚不存在的**目标**路径，本就不该校验；
+          - 提前 stat 还会把"NAS 偶发不可达"误判成"文件缺失"，反而制造噪声。
+          - 另外它会打断只关心参数传递的既有测试（用 a.txt 之类占位路径）。
+
+        Args:
+            local_path: 用例里写的本地路径，可能是相对或绝对。
+            action: 原始 action 文本，仅用于报错时定位是哪一步。
+
+        Returns:
+            解析后的路径（相对路径解析为绝对；绝对路径原样返回）。
+
+        Raises:
+            ValueError: 路径为空时。
+        """
+        raw = (local_path or "").strip()
+        if not raw:
+            raise ValueError(f"@adb 指令的本地路径不能为空: {action!r}")
+
+        # 用 os.path 而非 pathlib：本模块通篇 os.path（含 _suite_dir 的赋值），
+        # 混两套 API 只会让人多猜一次。
+        if os.path.isabs(raw):
+            return raw
+
+        # 套件目录未知（直接调 run_case 而没走 run_suite 的单测/嵌入式调用）时
+        # 退回 CWD，与改动前行为一致，不因缺基准而直接失败。
+        base = self._suite_dir or os.getcwd()
+        resolved = os.path.abspath(os.path.join(base, raw))
+        logger.debug("@adb 本地路径解析: %r → %s（基准 %s）", raw, resolved, base)
+        return resolved
 
     def _input_text(self, content: str, timeout: int, action: str) -> None:
         """往当前聚焦的输入框注入文本（`adb shell input text`，不走大模型）。
@@ -1843,7 +1906,18 @@ class TestRunner:
 
         `skip_home=True` 时只清弹窗、不重复按 home（用例 setup 自己已经写了 home）。
         异常全部吞掉：归位是尽力而为，不该因它失败而让用例判错。
+
+        **唤醒+解锁必须在按 home 之前**（实测踩过，见 _wake_and_unlock）：
+        灭屏/锁屏状态下 home 键无效，归位形同没做，后续步骤全在黑屏上操作。
+        `skip_home=True` 时唤醒**照做** —— 用例 setup 里的 `@adb:home` 同样
+        唤不醒灭屏设备，跳过唤醒等于把这个坑留给它。
         """
+        # 先唤醒解锁：屏幕是灭的时候，后面所有归位动作都是空转。
+        try:
+            self._wake_and_unlock(timeout)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("用例前归位（唤醒解锁）失败: %s", exc)
+
         if not skip_home:
             try:
                 self._adb_run(
@@ -1857,6 +1931,66 @@ class TestRunner:
             self._dismiss_popups(timeout, "@adb:dismiss_popups(用例前归位)")
         except Exception as exc:  # noqa: BLE001
             logger.warning("用例前归位（清弹窗）失败: %s", exc)
+
+    def _wake_and_unlock(self, timeout: int = 15) -> None:
+        """确保屏幕亮起且已解锁（无密码锁屏场景）。
+
+        **为什么必须有这一步**（实测的连带失败）：一条 AOD 用例执行
+        `input keyevent 26`(POWER) 熄屏后等 AOD，AOD 没起来，屏幕就停在纯黑灭屏；
+        它的 teardown 虽然发了 `keyevent 224`(WAKEUP)，但**只唤醒不解锁**，
+        亮屏后停在锁屏页。随后 4 条用例全部失败：
+          - 2 条断言判否，裁判解释是"当前截图为纯黑色"；
+          - 2 条卡在第 1 步的滑动手势上各 6 分钟 —— AI Agent 看不到任何 UI，
+            反复重试直到超时。单条用例烧掉 6 分钟且最终判错。
+        原来的归位只按 home + 清弹窗，这两者在灭屏/锁屏下都是空转。
+
+        动作顺序与理由：
+          1. `KEYCODE_WAKEUP`(224) 而不是 `KEYCODE_POWER`(26) —— POWER 是**开关**，
+             屏幕本来亮着时按它会把屏幕关掉，正好制造出想避免的黑屏；
+             WAKEUP 是幂等的"唤醒"，已亮屏时无副作用。
+          2. `wm dismiss-keyguard` 解锁。无密码设备直接进桌面；有密码设备会停在
+             密码页 —— 那种设备本就不适合跑无人值守冒烟，这里不尝试输密码。
+          3. 复查 `mScreenState`，仍非 ON 时补一次 WAKEUP。少数机型首次 WAKEUP
+             会被 dream/doze 状态吃掉。
+
+        异常不抛：归位是尽力而为，调用方已用 try 包住；这里只记日志。
+        """
+        self._adb_run(
+            ["shell", "input", "keyevent", _ADB_KEYEVENT_MAP["wakeup"]],
+            timeout, "@adb:wakeup(用例前归位)",
+        )
+        time.sleep(0.5)
+        # 解锁。`wm dismiss-keyguard` 对无密码锁屏可直接进桌面。
+        # **管道/分号必须放在单个字符串里**：_adb_run 走 subprocess 不带 shell=True，
+        # 拆成 ["wm","dismiss-keyguard",";","true"] 会把 ";" "true" 当字面参数传给
+        # adb，而不是 shell 语法。`; true` 是为了机型不支持该命令时不因非 0 退出码
+        # 触发 check=True 抛异常。
+        self._adb_run(
+            ["shell", "wm dismiss-keyguard 2>/dev/null; true"],
+            timeout, "@adb:dismiss_keyguard(用例前归位)",
+        )
+        time.sleep(0.5)
+
+        # 复查屏幕状态：少数机型从 doze/dream 出来时首次 WAKEUP 不生效。
+        # 同样把管道写进单字符串；grep 无命中会返回 1，故补 `; true` 兜底。
+        try:
+            out = self._adb_run(
+                ["shell", "dumpsys display | grep -m 1 mScreenState; true"],
+                timeout, "@adb:check_screen(用例前归位)",
+            )
+        except Exception as exc:  # noqa: BLE001 — 查不到状态就不补，别把归位搞成硬依赖
+            logger.debug("读取屏幕状态失败，跳过补唤醒: %s", exc)
+            return
+        # 没读到 mScreenState（不同机型字段名有差异）时不猜，避免误按 WAKEUP
+        text = (out or "").strip()
+        if not text or "ON" in text.upper():
+            return
+        logger.warning("首次唤醒后屏幕仍非 ON（%s），补一次 WAKEUP", text[:80])
+        self._adb_run(
+            ["shell", "input", "keyevent", _ADB_KEYEVENT_MAP["wakeup"]],
+            timeout, "@adb:wakeup(补唤醒)",
+        )
+        time.sleep(1.0)
 
     def _get_screen_size(self, timeout: int, action: str) -> tuple[int, int]:
         """读取设备分辨率，返回 (width, height)。解析失败回退 1080x2400。"""

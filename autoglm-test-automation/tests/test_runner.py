@@ -39,6 +39,81 @@ from autoglm_test.screenshot import ScreenshotManager
 
 
 # ---------------------------------------------------------------------------
+# 全文件兜底：不让测试真去碰 adb，也不真 sleep
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def _no_real_device_io(request, monkeypatch):
+    """挡掉三处会碰真实设备的默认行为，本文件全部测试自动生效。
+
+    **背景（实测）**：`py -m pytest tests/` 跑到 80% 左右就长时间不动，看着像死锁。
+    用 faulthandler 取栈发现进程其实一直在推进 —— 是在反复等真实 IO。逐层定位到
+    卡点是 `TestRunSuiteSuccessful::test_all_cases_passed` 这类调 `run_suite`
+    的测试，根因有三个，都是「不传就用真实实现」的默认值：
+
+      1. **ScreenRecordManager**（`runner.py` 构造函数里
+         `screen_record_manager or ScreenRecordManager(...)`）——
+         不传就造真的。`run_case` 会调它的 `start()`/`stop()`，那会起
+         `adb shell screenrecord` 子进程，`stop()` 里还有 `communicate(timeout=5)`
+         + `kill()` + `time.sleep(1)`。一条套件多条用例，开销按用例数翻倍。
+         **这一条不是本次改动引入的，是既有缺陷**，只是被下面第 2 条放大了。
+      2. **用例前归位** `_reset_to_home`（回桌面 + 唤醒解锁 + 清引导弹窗）——
+         真调 adb 与 `uiautomator dump`，并带共计 1.5~2.5s 的 sleep。
+      3. **`time.sleep`** —— 本文件多数测试没有 mock 它。
+
+    **为什么用 autouse fixture 而不是逐个改工厂**：本文件有 30+ 处直接
+    `TestRunner(...)` 构造点，只有 3 处走 `_make_runner`/`_make_suite_runner`/
+    `_make_replay_runner` 工厂。逐个补必然漏，且以后新增测试还会再踩。
+
+    **为什么不打桩 `_adb_run`**：试过，类级打桩会盖掉那些自己 mock
+    `subprocess.run` 来验证 adb 行为的测试（如 test_adb_run_passes_utf8_encoding），
+    造成大面积 FAIL。这里只挡「默认会碰设备」的入口，不动 adb 本身的实现。
+
+    要验证这些行为的测试自己注入即可（实例属性优先于类属性）：
+    TestResetToHome 直接调 `runner._reset_to_home()` 并覆盖 `runner._adb_run`，
+    不受本 fixture 影响。
+
+    少数测试**需要**这些真实行为，用 marker 按需退出（marker 在 conftest 注册）：
+        @pytest.mark.real_sleep       —— 靠真实 sleep 触发超时的测试
+        @pytest.mark.real_home_reset  —— 就是要验归位被调用的测试
+    """
+    import autoglm_test.runner as runner_module
+
+    # 1) 录屏管理器：换成 Mock，避免起 adb screenrecord 子进程。
+    #    没有测试需要真实录屏（要验的话自己注入 screen_record_manager），故无条件替换。
+    monkeypatch.setattr(
+        runner_module, "ScreenRecordManager",
+        lambda *a, **kw: MagicMock(), raising=False,
+    )
+
+    # 2) 用例前归位：把 _reset_to_home 换成 no-op。
+    #
+    #    **为什么不是改 RunnerConfig 的默认值**：RunnerConfig 是 dataclass，
+    #    它生成的 __init__ 把默认值编译进了函数签名的 __defaults__，
+    #    改 `__dataclass_fields__["case_home_reset"].default` 对已生成的 __init__
+    #    完全无效（实测：改完再 `RunnerConfig(output_dir="x").case_home_reset`
+    #    仍然是 True）。改 __defaults__ 元组能生效但极脆。
+    #
+    #    直接桩掉 _reset_to_home 更干净：它是归位的唯一入口，桩掉即整条链路
+    #    （adb home / 唤醒解锁 / 清弹窗）都不会执行。
+    #    TestCaseHomeReset 带 real_home_reset marker 跳过这条 —— 它要验
+    #    「run_case 确实调了归位」，且自己会覆盖实例属性来计数。
+    if "real_home_reset" not in request.keywords:
+        monkeypatch.setattr(
+            TestRunner, "_reset_to_home",
+            lambda self, timeout=15, *, skip_home=False: None,
+            raising=False,
+        )
+
+    # 3) 不真 sleep。**超时类测试必须保留真实 sleep** —— 它们靠 sleep 撑过
+    #    step.timeout / case.timeout 来触发超时分支，mock 掉会让步骤秒过、判成
+    #    PASSED（实测 test_timeout_marks_error 与
+    #    test_case_timeout_skips_remaining_steps 就是这么假绿的）。
+    if "real_sleep" not in request.keywords:
+        monkeypatch.setattr(runner_module.time, "sleep", lambda s: None)
+
+
+# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
@@ -85,6 +160,11 @@ def _make_runner(
     if max_steps is not None:
         agent_config = SimpleNamespace(max_steps=max_steps)
 
+    # 注意：**不在这里硬编码 case_home_reset=False**。
+    # 关闭归位统一由 autouse fixture `_no_real_device_io` 负责（它改 dataclass
+    # field 的 default，覆盖本文件所有 30+ 处构造点）。写死在工厂里会让带
+    # @pytest.mark.real_home_reset 的测试也关不掉归位 —— 实测 
+    # TestCaseHomeReset::test_run_case_invokes_reset 就是这么失败的。
     config = RunnerConfig(
         output_dir="test_results",
         agent_config=agent_config,
@@ -279,6 +359,9 @@ class TestMaxStepsExceeded:
 # ---------------------------------------------------------------------------
 
 class TestStepTimeout:
+    # 靠真实 sleep 撑过 step.timeout 来触发超时分支，不能被
+    # _no_real_device_io 的 sleep 桩短路（否则步骤秒过、判 PASSED 假绿）。
+    @pytest.mark.real_sleep
     def test_timeout_marks_error(self):
         """步骤超时时应标记为 ERROR。"""
         def slow_run(action):
@@ -961,6 +1044,7 @@ def _make_suite_runner(
         stop_on_failure=stop_on_failure,
         tags_filter=tags_filter,
         priority_filter=priority_filter,
+        # 同 _make_runner：不硬编码 case_home_reset，交给 autouse fixture 统一控制。
     )
     return TestRunner(
         config=config,
@@ -1533,6 +1617,8 @@ def _make_timeout_case(step_count: int, step_timeout: int, case_timeout: int) ->
     )
 
 
+# 同上：靠真实 sleep 撑过 case.timeout
+@pytest.mark.real_sleep
 def test_case_timeout_skips_remaining_steps(tmp_path):
     """每步 1.2s，case.timeout=1s，第 1 步跑完就超时，剩余 2 步 SKIPPED。"""
     agent = _SlowAgent(sleep_seconds=1.2)
@@ -3661,6 +3747,9 @@ class TestAdbRunErrorMessage:
         assert "failed to copy" in msg      # stdout 里的真因必须出现
 
 
+# 本类要验「run_case 确实会调用归位」，需要 case_home_reset 保持默认开启，
+# 故整类跳过 _no_real_device_io 里关闭该开关的那一步。
+@pytest.mark.real_home_reset
 class TestCaseHomeReset:
     """用例前归位：覆盖存量用例，且前一条用例异常退出也能回到干净桌面。"""
 

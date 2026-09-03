@@ -36,6 +36,12 @@ from autoglm_test.models import (
 )
 from autoglm_test.runner import AgentResult, DeviceFingerprint, TestRunner, select_branch
 from autoglm_test.screenshot import ScreenshotManager
+from autoglm_test.spd_feature import (
+    SPD_QUERY_ERROR_PREFIX,
+    SPD_UNSUPPORTED_PREFIX,
+    SpdGateResult,
+    SpdGateStatus,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1005,6 +1011,69 @@ class TestRetryLogic:
 
 
 # ---------------------------------------------------------------------------
+# SPD 特性门控
+# ---------------------------------------------------------------------------
+
+class TestSpdFeatureGate:
+    def test_unsupported_skips_before_ui_actions(self):
+        gate = MagicMock()
+        gate.evaluate.return_value = SpdGateResult(
+            SpdGateStatus.UNSUPPORTED,
+            ("SF-202507-002591",),
+            ("SF-202507-002591",),
+            f"{SPD_UNSUPPORTED_PREFIX} 当前机型不支持",
+        )
+        agent = _make_agent()
+        runner = _make_runner(agent=agent, max_retries=0)
+        runner.spd_feature_gate = gate
+        runner._reset_to_home = MagicMock()
+        case = _make_case()
+        case.required_spd_features = ["SF-202507-002591"]
+
+        result = runner.run_case(case)
+
+        assert result.status == CaseStatus.SKIPPED
+        assert result.skip_reason.startswith(SPD_UNSUPPORTED_PREFIX)
+        runner._reset_to_home.assert_not_called()
+        agent.run.assert_not_called()
+        runner.screen_record_manager.start.assert_not_called()
+
+    def test_query_error_becomes_error_step(self):
+        gate = MagicMock()
+        gate.evaluate.return_value = SpdGateResult(
+            SpdGateStatus.QUERY_ERROR,
+            ("SF-202507-002591",),
+            message="SPD 配置不完整",
+        )
+        runner = _make_runner(max_retries=0)
+        runner.spd_feature_gate = gate
+        case = _make_case()
+        case.required_spd_features = ["SF-202507-002591"]
+
+        result = runner.run_case(case)
+
+        assert result.status == CaseStatus.ERROR
+        assert result.step_results[0].status == StepStatus.ERROR
+        assert result.step_results[0].error_message.startswith(SPD_QUERY_ERROR_PREFIX)
+
+    def test_supported_executes_normally(self):
+        gate = MagicMock()
+        gate.evaluate.return_value = SpdGateResult(
+            SpdGateStatus.SUPPORTED, ("SF-202507-002591",)
+        )
+        agent = _make_agent()
+        runner = _make_runner(agent=agent, max_retries=0)
+        runner.spd_feature_gate = gate
+        case = _make_case()
+        case.required_spd_features = ["SF-202507-002591"]
+
+        result = runner.run_case(case)
+
+        assert result.status == CaseStatus.PASSED
+        agent.run.assert_called_once_with("步骤1")
+
+
+# ---------------------------------------------------------------------------
 # Helpers for run_suite tests
 # ---------------------------------------------------------------------------
 
@@ -1276,6 +1345,28 @@ class TestStopOnFailure:
         assert result.total == 2
         # 第二个用例应该被执行（不是 SKIPPED）
         assert result.case_results[1].status != CaseStatus.SKIPPED
+
+    def test_skipped_case_does_not_stop_remaining_cases(self):
+        """条件性 SKIPPED 不是失败，即使 stop_on_failure=True 也继续后续用例。"""
+        case1 = _make_case(case_id="TC-SPD")
+        case2 = _make_case(case_id="TC-NEXT")
+        suite = _make_suite(cases=[case1, case2])
+        runner = _make_suite_runner(stop_on_failure=True)
+        results = {
+            "TC-SPD": CaseResult(case1, CaseStatus.SKIPPED, [], 0.0),
+            "TC-NEXT": CaseResult(case2, CaseStatus.PASSED, [], 0.0),
+        }
+        runner.run_case = MagicMock(side_effect=lambda case: results[case.id])
+
+        with patch("autoglm_test.runner.TestCaseLoader") as MockLoader:
+            MockLoader.return_value.load_suite.return_value = suite
+            result = runner.run_suite("fake_path.yaml")
+
+        assert [item.status for item in result.case_results] == [
+            CaseStatus.SKIPPED,
+            CaseStatus.PASSED,
+        ]
+        assert runner.run_case.call_count == 2
 
 
 # ---------------------------------------------------------------------------
@@ -3878,3 +3969,56 @@ class TestNoninteractiveCallbacks:
         assert noninteractive_confirmation("x") is False
         with pytest.raises(ManualInterventionRequired):
             noninteractive_takeover("y")
+
+
+class TestSuiteSpdGateOrdering:
+    def test_all_spd_unsupported_skips_suite_setup(self):
+        case = _make_case(case_id="TC-SPD")
+        case.required_spd_features = ["SF-202507-002591"]
+        suite = _make_suite(
+            cases=[case],
+            setup=[TestStep(action="suite setup", screenshot_after=False)],
+        )
+        gate = MagicMock()
+        gate.evaluate.return_value = SpdGateResult(
+            SpdGateStatus.UNSUPPORTED,
+            ("SF-202507-002591",),
+            ("SF-202507-002591",),
+            f"{SPD_UNSUPPORTED_PREFIX} 当前机型不支持",
+        )
+        agent = _make_agent()
+        runner = _make_suite_runner(agent=agent)
+        runner.spd_feature_gate = gate
+
+        with patch("autoglm_test.runner.TestCaseLoader") as MockLoader:
+            MockLoader.return_value.load_suite.return_value = suite
+            result = runner.run_suite("fake_path.yaml")
+
+        assert result.skipped == 1
+        assert result.case_results[0].skip_reason.startswith(SPD_UNSUPPORTED_PREFIX)
+        agent.run.assert_not_called()
+
+    def test_supported_case_runs_suite_setup_after_spd_check(self):
+        call_order = []
+        case = _make_case(case_id="TC-SPD")
+        case.required_spd_features = ["SF-202507-002591"]
+        suite = _make_suite(
+            cases=[case],
+            setup=[TestStep(action="suite setup", screenshot_after=False)],
+        )
+        gate = MagicMock()
+        gate.evaluate.side_effect = lambda required: (
+            call_order.append("spd")
+            or SpdGateResult(SpdGateStatus.SUPPORTED, tuple(required))
+        )
+        agent = _make_agent(side_effect=lambda action: call_order.append(action) or AgentResult(steps=1))
+        runner = _make_suite_runner(agent=agent)
+        runner.spd_feature_gate = gate
+
+        with patch("autoglm_test.runner.TestCaseLoader") as MockLoader:
+            MockLoader.return_value.load_suite.return_value = suite
+            result = runner.run_suite("fake_path.yaml")
+
+        assert result.passed == 1
+        assert call_order.index("spd") < call_order.index("suite setup")
+        assert gate.evaluate.call_count == 2

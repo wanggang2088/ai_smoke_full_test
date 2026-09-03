@@ -118,6 +118,7 @@ class TestLoadSuite:
         assert tc2.priority == Priority.P1
         assert tc2.tags == []
         assert tc2.timeout == 300
+        assert tc2.required_spd_features == []
         # setup 缺省不再是空列表：loader 会兜底补一步"回桌面"（项目规则 §6 起点归位）。
         # 存量 cases.yaml 大量没写 setup，不归位就会从上一条用例残留的界面开始执行。
         # 详见 TestDefaultSetupHome。
@@ -171,6 +172,43 @@ class TestLoadCase:
         assert case.timeout == 60
         assert len(case.steps) == 1
         assert case.steps[0].assertion == "操作完成"
+
+    def test_required_spd_features_parsed(self, loader, tmp_path):
+        data = {
+            "id": "TC-SPD",
+            "name": "SPD 门控用例",
+            "required_spd_features": ["SF-202507-002591", "SF-202507-001700"],
+            "steps": [{"action": "执行操作"}],
+        }
+        path = tmp_path / "spd_case.yaml"
+        path.write_text(yaml.dump(data, allow_unicode=True), encoding="utf-8")
+        case = loader.load_case(str(path))
+        assert case.required_spd_features == [
+            "SF-202507-002591",
+            "SF-202507-001700",
+        ]
+
+    @pytest.mark.parametrize(
+        "value, message",
+        [
+            ("SF-202507-002591", "必须是列表"),
+            ([""], "非空字符串"),
+            ([123], "非空字符串"),
+            (["SPD-1"], "格式非法"),
+            (["SF-202507-002591", "SF-202507-002591"], "重复编码"),
+        ],
+    )
+    def test_required_spd_features_invalid(self, loader, tmp_path, value, message):
+        data = {
+            "id": "TC-SPD",
+            "name": "SPD 门控用例",
+            "required_spd_features": value,
+            "steps": [{"action": "执行操作"}],
+        }
+        path = tmp_path / "bad_spd_case.yaml"
+        path.write_text(yaml.dump(data, allow_unicode=True), encoding="utf-8")
+        with pytest.raises(SuiteLoadError, match=message):
+            loader.load_case(str(path))
 
     def test_case_file_not_found(self, loader):
         with pytest.raises(SuiteLoadError, match="用例文件不存在"):

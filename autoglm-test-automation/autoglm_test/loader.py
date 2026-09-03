@@ -19,6 +19,7 @@ from autoglm_test.models import (
     TestStep,
     TestSuite,
 )
+from autoglm_test.spd_feature import SPD_FEATURE_CODE_RE
 
 
 # 有效的优先级值集合
@@ -257,6 +258,30 @@ class TestCaseLoader:
             )
         precondition = self._parse_steps(raw_precondition)
 
+        # ---- SPD 特性门控（可选；多项为 AND）----
+        raw_spd_features = raw.get("required_spd_features", [])
+        if not isinstance(raw_spd_features, list):
+            raise SuiteLoadError(
+                f"用例 '{case_id}' 的 'required_spd_features' 必须是列表"
+            )
+        required_spd_features: list[str] = []
+        for feature in raw_spd_features:
+            if not isinstance(feature, str) or not feature.strip():
+                raise SuiteLoadError(
+                    f"用例 '{case_id}' 的 'required_spd_features' 每一项必须是非空字符串"
+                )
+            code = feature.strip()
+            if not SPD_FEATURE_CODE_RE.fullmatch(code):
+                raise SuiteLoadError(
+                    f"用例 '{case_id}' 的 SPD 特性编码格式非法: {code}"
+                    "（应为 SF-YYYYMM-XXXXXX）"
+                )
+            if code in required_spd_features:
+                raise SuiteLoadError(
+                    f"用例 '{case_id}' 的 'required_spd_features' 包含重复编码: {code}"
+                )
+            required_spd_features.append(code)
+
         # 框架层兜底：YAML 未写 setup 时自动补一步"回桌面"（项目规则 §6 起点归位）。
         # 为什么在 loader 而不是只靠生成期：存量已入库的 cases.yaml 大量没有 setup，
         # 不归位就会从上一条用例残留的界面开始执行 → 点空 / 断言判否的假失败。
@@ -313,6 +338,7 @@ class TestCaseLoader:
             exec_mode=exec_mode,
             idempotent_replay=idempotent_replay,
             gate_stage=gate_stage,
+            required_spd_features=required_spd_features,
         )
 
     def _parse_steps(self, raw_steps: list) -> list[TestStep]:

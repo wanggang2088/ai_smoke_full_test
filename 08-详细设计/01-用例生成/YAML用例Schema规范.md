@@ -28,6 +28,7 @@
 | gate_stage | enum | 否 | `shadow` / `enforcing` / `quarantined`（默认shadow）—— 灰度阶段，决定失败时能否拦门禁，详见 §8 |
 | test_type | enum | 否 | `功能测试` / `UI测试` / `接口测试` / `性能测试`（默认`功能测试`） |
 | feature_id | string | 否 | 关联特性ID，如 `HM-FL-001`，用于代码变更→测试触发的追溯 |
+| required_spd_features | list<string> | 否 | 当前机型执行本用例必须支持的 SPD 四级特性编码；多项为 AND，缺省不启用门控，详见 §9 |
 | related_files | list<string> | 否 | 关联的代码文件路径，如 `["handlemode/src/.../HandleModeManager.kt"]` |
 | timeout | int | 否 | 单步超时秒数（默认60） |
 | setup | list<Step> | 否 | 前置操作 |
@@ -97,6 +98,8 @@ setup:
   status: "active"
   test_type: "功能测试"
   feature_id: "SP-CF-001"
+  required_spd_features:
+    - "SF-202507-002591"
   related_files:
     - "smartpanel/src/.../SmartPanelViewManager.kt"
     - "smartpanel/src/.../ConvenientFileManager.kt"
@@ -127,6 +130,7 @@ setup:
 | related_files路径 | 必须为代码仓库内的相对路径，不含绝对路径前缀 |
 | test_type枚举 | 仅允许 `功能测试`、`UI测试`、`接口测试`、`性能测试` |
 | gate_stage枚举 | 仅允许 `shadow`、`enforcing`、`quarantined`；非法取值报 `SuiteLoadError`（不静默降级，避免写错拼写导致用例悄悄失去/获得拦门禁能力） |
+| required_spd_features格式 | 必须为列表；每项为非空且不重复的 `SF-YYYYMM-XXXXXX` 编码；缺省或空列表表示不启用 SPD 门控 |
 
 ## 5. 编写标准
 
@@ -373,3 +377,27 @@ HIOS 平台 Style 区有 `HiOS`/`Vision Art` 两种风格；XOS 平台 Style 区
   配成 `enforcing`（插件参数 `default_gate_stage`），或给已验证稳定的用例显式写
   `gate_stage: enforcing`。
 - 未升级的 loader 遇到该键静默忽略，不报错、不影响执行。
+
+## 9. 前置门字段说明
+
+### 9.1 通用前置门（precondition）
+
+`precondition` 描述可由执行环境直接判定的通用前置条件。它与 `setup` 不同：前者决定用例是否进入业务步骤，后者负责准备业务状态。
+
+### 9.2 SPD 特性门控（required_spd_features）
+
+> **可选字段，缺省或空列表表示不启用。** 仅当用例依赖明确的 SPD 四级特性时填写；编码必须由研发从 SPD 确认，禁止 AI 根据用例名称、模块、`tags` 或 `feature_id` 猜测。
+
+```yaml
+required_spd_features:
+  - "SF-202507-002591"
+  - "SF-202507-002592"
+```
+
+- 编码格式为 `SF-YYYYMM-XXXXXX`，与带两位用例序号的 `id` 不同，也不复用代码追溯字段 `feature_id`。
+- 多个编码采用 **AND** 语义：当前机型全部支持才进入用例执行；任一明确不支持时，用例记为 `SKIPPED`，不拦门禁，也不因 `stop_on_failure` 中止后续用例。
+- SPD 登录、查询、协议解析、设备事实读取异常，以及“无匹配项目 / 无匹配版本 / 无有效特性配置”等空数据场景，用例记为 `ERROR`，由插件归为平台问题并映射为 `manual` + `fail_reason: platform`；不得把查询异常或空数据伪装成“不支持”。
+- 套件先对过滤后的全部用例预检 SPD，再决定是否执行 `suite.setup`。若全部用例都因 SPD 不支持或查询异常而不可执行，则跳过 `suite.setup`；单条门控也发生在录屏、设备归位、`precondition`、case `setup` 和业务步骤之前。没有用例声明该字段时，框架不读取 SPD 配置、不读取设备事实、不访问 SPD。
+- SPD 原始响应仅在进程内存中解析和缓存，不得写入 YAML、日志、报告或落盘缓存；报告仅记录门控状态及必要的脱敏原因。成功结果默认缓存 300 秒，查询错误默认缓存 30 秒，TTL 从首次写入开始计算，命中缓存不会续期；过期后重新查询。缓存按 endpoint、用户名、机型和系统版本隔离且不含密码。请求限频在进程内共享，多个 Runner/client 也必须遵守同一最小请求间隔。
+
+该字段回答“当前机型是否应执行本用例”；`precondition` 回答通用环境条件是否满足；`gate_stage` 回答业务失败能否拦 MR；三者相互独立。

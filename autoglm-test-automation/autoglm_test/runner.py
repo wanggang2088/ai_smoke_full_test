@@ -49,6 +49,11 @@ from autoglm_test.api_probe import APIProbe
 from autoglm_test.device_readiness import DeviceReadinessChecker
 from autoglm_test.diagnostic_artifact import DiagnosticArtifact, write_artifact
 from autoglm_test.screenshot_diagnostics import ScreenshotDiagnostics
+from autoglm_test.spd_feature import (
+    SPD_QUERY_ERROR_PREFIX,
+    SpdFeatureGate,
+    SpdGateStatus,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -447,6 +452,7 @@ class TestRunner:
         screenshot_diagnostics: ScreenshotDiagnostics | None = None,
         telemetry: AgentTelemetry | None = None,
         artifact_syncer: Any | None = None,
+        spd_feature_gate: SpdFeatureGate | None = None,
     ) -> None:
         self.config = config
         self.agent = agent
@@ -484,6 +490,9 @@ class TestRunner:
         self.telemetry = telemetry or AgentTelemetry()
         # 诊断产物 NAS 同步回调（需求 19.6，可选）
         self.artifact_syncer = artifact_syncer
+        # SPD 门控延迟创建：没有用例声明 required_spd_features 时不读设备、不读配置、
+        # 不访问 SPD。注入 fake gate 可让单测完全脱离网络。
+        self.spd_feature_gate = spd_feature_gate
         # API 预检结果（缓存一次，供 artifact + 首步门禁复用）
         self._api_probe_result: Any | None = None
         # 首个自然语言步骤是否已做过 API 预检
@@ -2479,10 +2488,65 @@ class TestRunner:
             return "展锐"
         return "unknown"
 
+    def _evaluate_spd_gate(self, case: TestCase) -> CaseResult | None:
+        """在任何 UI/录屏操作前执行 SPD 门控；放行时返回 ``None``。"""
+        required = list(getattr(case, "required_spd_features", []) or [])
+        if not required:
+            return None
+        if self.spd_feature_gate is None:
+            self.spd_feature_gate = SpdFeatureGate(
+                getprop=lambda name: self._adb_run(
+                    ["shell", "getprop", name], 10, f"getprop {name}"
+                )
+            )
+        started_at = datetime.now()
+        gate_result = self.spd_feature_gate.evaluate(required)
+        finished_at = datetime.now()
+        duration = (finished_at - started_at).total_seconds()
+        if gate_result.status == SpdGateStatus.SUPPORTED:
+            logger.info("用例 %s 所需 SPD 特性均支持，继续执行", case.id)
+            return None
+        if gate_result.status == SpdGateStatus.UNSUPPORTED:
+            logger.info("用例 %s 因机型 SPD 特性不支持而跳过", case.id)
+            return CaseResult(
+                case=case,
+                status=CaseStatus.SKIPPED,
+                step_results=[],
+                duration=duration,
+                started_at=started_at,
+                finished_at=finished_at,
+                skip_reason=gate_result.message,
+            )
+
+        safe_message = gate_result.message or "SPD 查询失败"
+        error_message = f"{SPD_QUERY_ERROR_PREFIX} {safe_message}"
+        logger.error("用例 %s 的 SPD 特性门控查询失败", case.id)
+        return CaseResult(
+            case=case,
+            status=CaseStatus.ERROR,
+            step_results=[
+                StepResult(
+                    step=TestStep(
+                        action="查询当前机型的 SPD 特性支持状态",
+                        assertion="用例要求的 SPD 特性均明确支持",
+                        screenshot_after=False,
+                    ),
+                    status=StepStatus.ERROR,
+                    duration=duration,
+                    agent_steps=0,
+                    error_message=error_message,
+                )
+            ],
+            duration=duration,
+            started_at=started_at,
+            finished_at=finished_at,
+        )
+
     def run_case(self, case: TestCase) -> CaseResult:
         """执行单个测试用例。
 
         流程:
+            0. 按 required_spd_features 执行 SPD 门控；不支持跳过，查询异常报错
             1. 执行用例级 setup，失败则标记 ERROR 并跳过所有步骤
             2. 按顺序执行步骤，某步骤失败则终止后续步骤
             3. 如果失败且 max_retries > 0，重置 agent 并重试
@@ -2494,6 +2558,10 @@ class TestRunner:
         Returns:
             CaseResult 包含用例状态、步骤结果和耗时。
         """
+        spd_result = self._evaluate_spd_gate(case)
+        if spd_result is not None:
+            return spd_result
+
         # 方案 B：执行前按当前设备指纹选分支，用所选分支 steps 覆盖执行用 steps。
         # 无 platform_branches 的单平台用例 select_branch 恒返回顶层 case.steps，
         # 此时不做任何替换，既有行为 0 改变（向后兼容硬约束）。
@@ -2797,19 +2865,34 @@ class TestRunner:
             self._generate_report(skipped_result)
             return skipped_result
 
+        # 3. 预先评估所有用例的 SPD 门控。必须在套件 setup 之前完成，避免当前机型
+        #    不支持的用例触发无意义的 UI/ADB 准备动作。门控结果在此暂存，后续循环
+        #    直接复用；支持的用例仍由 run_case 在执行前再次走实例内缓存的门控路径。
+        spd_gate_results: dict[str, CaseResult] = {}
+        executable_cases: list[TestCase] = []
+        for case in cases:
+            spd_result = self._evaluate_spd_gate(case)
+            if spd_result is None:
+                executable_cases.append(case)
+            else:
+                spd_gate_results[case.id] = spd_result
+
         try:
-            # 3. 执行套件级 setup
-            for step in suite.setup:
+            # 4. 执行套件级 setup。没有任何可执行用例时不执行 setup，避免 SPD 全量
+            #    skip/query error 场景仍产生 UI 副作用；套件 teardown 仍按原约定执行。
+            for step in suite.setup if executable_cases else []:
                 result = self._execute_step(step)
                 if result.status != StepStatus.PASSED:
                     suite_setup_failed = True
                     break
 
-            # 4. 执行用例
+            # 5. 执行用例
             if suite_setup_failed:
-                # setup 失败 → 所有用例标记为 SKIPPED (需求 4.2)
+                # setup 失败 → 未预先判定的用例标记为 SKIPPED；SPD 门控已有明确结果的
+                # 用例保留其原始 SKIPPED/ERROR，不被套件 setup 结果覆盖。
                 for case in cases:
-                    case_results.append(CaseResult(
+                    precomputed = spd_gate_results.get(case.id)
+                    case_results.append(precomputed or CaseResult(
                         case=case,
                         status=CaseStatus.SKIPPED,
                         step_results=[],
@@ -2829,39 +2912,43 @@ class TestRunner:
                         ))
                         continue
 
-                    try:
-                        case_result = self.run_case(case)
-                    except DeviceConnectionError as exc:
-                        # 需求 12.1: ADB 断连 → 当前用例 ERROR
-                        logger.error("ADB 设备断连: %s", exc)
-                        case_result = CaseResult(
-                            case=case,
-                            status=CaseStatus.ERROR,
-                            step_results=[],
-                            duration=0.0,
-                        )
-                        case_results.append(case_result)
+                    precomputed = spd_gate_results.get(case.id)
+                    if precomputed is not None:
+                        case_result = precomputed
+                    else:
+                        try:
+                            case_result = self.run_case(case)
+                        except DeviceConnectionError as exc:
+                            # 需求 12.1: ADB 设备断连 → 当前用例 ERROR
+                            logger.error("ADB 设备断连: %s", exc)
+                            case_result = CaseResult(
+                                case=case,
+                                status=CaseStatus.ERROR,
+                                step_results=[],
+                                duration=0.0,
+                            )
+                            case_results.append(case_result)
 
-                        # 尝试重连
-                        if self._reconnect_device():
-                            # 重连成功，继续执行后续用例
-                            continue
-                        else:
-                            # 需求 12.2: 重连失败 → 剩余用例 SKIPPED
-                            device_lost = True
-                            continue
+                            # 尝试重连
+                            if self._reconnect_device():
+                                # 重连成功，继续执行后续用例
+                                continue
+                            else:
+                                # 需求 12.2: 重连失败 → 剩余用例 SKIPPED
+                                device_lost = True
+                                continue
 
                     case_results.append(case_result)
 
                     # stop_on_failure 检查
                     if (
                         self.config.stop_on_failure
-                        and case_result.status != CaseStatus.PASSED
+                        and case_result.status in (CaseStatus.FAILED, CaseStatus.ERROR)
                     ):
                         stopped = True
 
         finally:
-            # 5. 套件级 teardown 始终执行 (需求 4.3)
+            # 6. 套件级 teardown 始终执行 (需求 4.3)
             for step in suite.teardown:
                 try:
                     self._execute_step(step)

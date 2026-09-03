@@ -151,6 +151,11 @@ class TestCase:
     #
     # 执行时机在 setup **之前**：条件都不成立，归位/授权这些准备动作没必要做。
     precondition: list[TestStep] = field(default_factory=list)
+    # ---- SPD 特性门控（可选）----
+    # 填 SPD 四级特性编码；多项为 AND。框架在任何 UI 操作前动态查询当前机型：
+    # 全部明确支持才执行，明确不支持记 SKIPPED，查询/认证/设备事实异常记 ERROR。
+    # SPD 原始响应仅在进程内存中使用，不进入 TestCase、报告或落盘缓存。
+    required_spd_features: list[str] = field(default_factory=list)
 
 
 @dataclass

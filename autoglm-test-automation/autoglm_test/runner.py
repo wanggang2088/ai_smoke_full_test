@@ -46,7 +46,12 @@ from autoglm_test.agent_telemetry import (
     STEP_TIMEOUT_THREAD_STOPPED,
 )
 from autoglm_test.api_probe import APIProbe
-from autoglm_test.device_readiness import DeviceReadinessChecker
+from autoglm_test.device_readiness import (
+    DEVICE_BLACK_SCREEN,
+    DEVICE_LOCKED,
+    DEVICE_NOT_HOME,
+    DeviceReadinessChecker,
+)
 from autoglm_test.diagnostic_artifact import DiagnosticArtifact, write_artifact
 from autoglm_test.screenshot_diagnostics import ScreenshotDiagnostics
 from autoglm_test.spd_feature import (
@@ -327,6 +332,15 @@ _ADB_REBOOT_KEYS = {"reboot"}
 #   AUTOGLM_EDIT_MODE_Y_RATIO      固定/回退落点 y 占屏高比例(默认 0.18)
 #   AUTOGLM_EDIT_MODE_LONGPRESS_MS 长按时长毫秒(默认 800)
 _ADB_EDIT_MODE_KEYS = {"edit_mode"}
+
+# 就绪预检未通过时**可自动恢复**的分类（见 TestRunner._recover_device_readiness）。
+# 这三类都是"设备健康、只是状态不对"，`_reset_to_home()`（唤醒解锁 + 回桌面 +
+# 清弹窗）即可救回。
+# 刻意不含 DEVICE_OOBE：用户初始化未完成得靠刷机/跳 OOBE 流程，adb 层恢复不了，
+# 硬跑只会把"设备没准备好"变成一堆看不懂的用例失败。
+_RECOVERABLE_READINESS_CLASSIFICATIONS = frozenset(
+    {DEVICE_LOCKED, DEVICE_BLACK_SCREEN, DEVICE_NOT_HOME}
+)
 
 # 手势导航「底部上滑回桌面」：@adb:swipe_up_home
 # 为什么必须 adb 直通：手势导航的上滑必须从屏幕**最下沿**起手(实测起点须落在屏高
@@ -1904,6 +1918,77 @@ class TestRunner:
         first = str(getattr(setup[0], "action", "") or "").strip().lower()
         return first in (f"{ADB_SHORTCUT_PREFIX}home", f"{ADB_SHORTCUT_PREFIX}home ")
 
+    def _recover_device_readiness(self, result: Any) -> Any:
+        """就绪预检未通过时先尝试恢复，再复检一次；返回最终结果。
+
+        **为什么需要这一步**（实测踩过，2026-09-04 应用门禁 LK7KDEVA17000013）：
+        预检判 `DEVICE_LOCKED (interactive=False keyguard=True provisioned=1 setup=1)`
+        → 整套用例被 SKIPPED、一条都没跑。但 `provisioned=1 setup=1` 说明 OOBE 早过了，
+        设备是健康的，只是**屏幕超时灭屏并落到锁屏页**。而框架自己就有
+        `_reset_to_home()`（唤醒解锁 + 回桌面 + 清弹窗）—— 它在**每条用例前**都会跑，
+        偏偏晚于这道门禁，等于"框架在自己有能力修复的前一刻先把整套用例毙了"。
+
+        应用门禁场景尤其致命：它**不跑刷机插件**，设备就是上一轮用完的状态
+        （灭屏/锁屏/停在别的应用），几乎必然撞上这个门禁。
+
+        边界：
+          * `device_readiness.py` 保持**只读**（它"绝不执行恢复动作"的定位是对的），
+            恢复动作放在 runner —— 恢复能力本来就归 runner。
+          * 只恢复"设备健康、只是状态不对"的分类；`DEVICE_OOBE` 不恢复：
+            用户初始化没走完得靠刷机/跳 OOBE 流程，这里硬跑只会得到一堆假失败。
+          * 只恢复**一次**，然后复检。复检仍未就绪就照旧拦截 —— 真坏的设备
+            必须拦住，不能靠反复重试把问题拖成超时。
+          * 恢复动作异常全部吞掉：恢复是尽力而为，抛出来会让整套用例变成崩溃而非
+            SKIPPED，反而更难排查。
+        """
+        classification = getattr(result, "classification", "")
+        if classification not in _RECOVERABLE_READINESS_CLASSIFICATIONS:
+            logger.warning(
+                "设备就绪预检未通过（%s），该分类不做自动恢复（需刷机/跳 OOBE）",
+                classification or "?",
+            )
+            return result
+
+        logger.warning(
+            "设备就绪预检未通过（%s），尝试恢复：唤醒解锁 + 回桌面 + 清引导弹窗",
+            classification,
+        )
+        try:
+            self._reset_to_home()
+        except Exception as exc:  # noqa: BLE001 - 恢复失败仍走复检，由复检定结论
+            logger.warning("设备恢复动作失败: %s: %s", type(exc).__name__, exc)
+
+        try:
+            recovered = self.device_readiness_checker.check()  # type: ignore[union-attr]
+        except Exception as exc:  # noqa: BLE001 - 复检异常时保留原结果，照旧拦截
+            logger.warning("设备就绪复检异常: %s: %s", type(exc).__name__, exc)
+            return result
+
+        # 恢复过程留档：分类前后值 + 是否恢复成功，一起进诊断产物，
+        # 否则报告里只看到最终 DEVICE_READY，看不出中间被救过一次。
+        try:
+            recovered.raw["recovery"] = {
+                "attempted": True,
+                "classification_before": classification,
+                "classification_after": getattr(recovered, "classification", "?"),
+                "recovered": bool(getattr(recovered, "ready", False)),
+                "action": "wake_and_unlock + home + dismiss_popups",
+            }
+        except Exception:  # noqa: BLE001 - 留档失败不影响结论
+            pass
+
+        if getattr(recovered, "ready", False):
+            logger.info(
+                "设备已恢复就绪（%s → %s），继续执行全部用例",
+                classification, getattr(recovered, "classification", "?"),
+            )
+        else:
+            logger.warning(
+                "设备恢复后仍未就绪（%s → %s）",
+                classification, getattr(recovered, "classification", "?"),
+            )
+        return recovered
+
     def _reset_to_home(self, timeout: int = 15, *, skip_home: bool = False) -> None:
         """用例执行前把设备归位到干净桌面：回桌面 + 清引导弹窗。
 
@@ -2819,11 +2904,18 @@ class TestRunner:
         case_results: list[CaseResult] = []
         suite_setup_failed = False
 
-        # 2.5 设备就绪只读预检（需求 15）：未就绪 → 所有用例标记 SKIPPED、不执行 setup。
+        # 2.5 设备就绪预检（需求 15）：未就绪 → **先尝试恢复**，恢复后仍未就绪才
+        #     把全部用例标记 SKIPPED、不执行 setup。
         device_not_ready = False
         if self.device_readiness_checker is not None:
             try:
                 self._device_readiness_result = self.device_readiness_checker.check()
+                if not getattr(self._device_readiness_result, "ready", False):
+                    # 能恢复的先恢复：应用门禁不跑刷机插件，设备是"上一轮用完"的状态
+                    # （灭屏/锁屏/停在别的应用），拦下来等于什么都没验。
+                    self._device_readiness_result = self._recover_device_readiness(
+                        self._device_readiness_result
+                    )
                 if not getattr(self._device_readiness_result, "ready", False):
                     device_not_ready = True
                     logger.warning(

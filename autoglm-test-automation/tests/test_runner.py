@@ -12,7 +12,10 @@ from hypothesis import strategies as st
 
 from autoglm_test.assertion import AssertionChecker
 from autoglm_test.device_readiness import (
+    DEVICE_BLACK_SCREEN,
+    DEVICE_LOCKED,
     DEVICE_NOT_HOME,
+    DEVICE_OOBE,
     DEVICE_READY,
     DeviceReadinessResult,
 )
@@ -3170,7 +3173,8 @@ class TestRunSuiteReadinessGate:
             with caplog.at_level("WARNING"):
                 result = runner.run_suite("fake_path.yaml")
 
-        assert checker.calls == 1
+        # 恢复可救的分类会先恢复再复检 → check 调用 2 次（首检 + 复检）
+        assert checker.calls == 2
         assert result.total == 2
         assert result.skipped == 2
         assert all(cr.status == CaseStatus.SKIPPED for cr in result.case_results)
@@ -4022,3 +4026,196 @@ class TestSuiteSpdGateOrdering:
         assert result.passed == 1
         assert call_order.index("spd") < call_order.index("suite setup")
         assert gate.evaluate.call_count == 2
+
+
+# ===========================================================================
+# 就绪预检未通过 → 先恢复再复检（应用门禁不跑刷机插件，设备是上一轮用完的状态）
+#
+# 实测背景（2026-09-04 应用门禁 LK7KDEVA17000013）：预检判
+# DEVICE_LOCKED (interactive=False keyguard=True provisioned=1 setup=1)
+# → 整套用例 SKIPPED、一条没跑。但 provisioned=1 setup=1 说明 OOBE 早过了，
+# 设备只是灭屏+锁屏；框架自己的 _reset_to_home() 完全能救回，只是跑得比这道门禁晚。
+# ===========================================================================
+class _SequenceReadinessChecker:
+    """按序返回多次 check() 结果，用于验证"首检未就绪 → 恢复 → 复检"。"""
+
+    def __init__(self, *results):
+        self._results = list(results)
+        self.calls = 0
+
+    def check(self):
+        self.calls += 1
+        idx = min(self.calls - 1, len(self._results) - 1)
+        return self._results[idx]
+
+
+def _readiness_runner(checker, agent=None):
+    return TestRunner(
+        config=RunnerConfig(output_dir="test_results", max_retries=0),
+        agent=agent or _make_agent(),
+        screenshot_manager=_make_screenshot_manager(),
+        device_readiness_checker=checker,
+    )
+
+
+class TestRunSuiteReadinessRecovery:
+    """未就绪 → 恢复 → 复检：能救的救回来，救不了的照旧拦截。"""
+
+    @pytest.mark.parametrize(
+        "classification", [DEVICE_LOCKED, DEVICE_BLACK_SCREEN, DEVICE_NOT_HOME]
+    )
+    def test_recoverable_classification_recovers_and_runs_all_cases(
+        self, classification, caplog
+    ):
+        """锁屏/黑屏/非桌面：恢复后复检就绪 → 用例照常全跑，不再 SKIPPED。"""
+        suite = _make_suite()
+        agent = _make_agent()
+        checker = _SequenceReadinessChecker(
+            _readiness_result(ready=False, classification=classification),
+            _readiness_result(ready=True, classification=DEVICE_READY),
+        )
+        runner = _readiness_runner(checker, agent)
+        reset = MagicMock()
+        runner._reset_to_home = reset
+
+        with patch("autoglm_test.runner.TestCaseLoader") as MockLoader:
+            MockLoader.return_value.load_suite.return_value = suite
+            with caplog.at_level("INFO"):
+                result = runner.run_suite("fake_path.yaml")
+
+        assert checker.calls == 2                    # 首检 + 复检
+        assert reset.called                          # 真的做了恢复动作
+        assert result.total == 2
+        assert result.passed == 2
+        assert result.skipped == 0
+        assert "尝试恢复" in caplog.text
+        assert "设备已恢复就绪" in caplog.text
+        assert "跳过全部用例" not in caplog.text
+
+    def test_oobe_is_not_recovered_and_still_blocks(self, caplog):
+        """OOBE 未完成不做自动恢复：adb 层救不了，硬跑只会得到一堆假失败。"""
+        suite = _make_suite()
+        agent = _make_agent()
+        checker = _FakeReadinessChecker(
+            _readiness_result(ready=False, classification=DEVICE_OOBE)
+        )
+        runner = _readiness_runner(checker, agent)
+        reset = MagicMock()
+        runner._reset_to_home = reset
+
+        with patch("autoglm_test.runner.TestCaseLoader") as MockLoader:
+            MockLoader.return_value.load_suite.return_value = suite
+            with caplog.at_level("WARNING"):
+                result = runner.run_suite("fake_path.yaml")
+
+        assert checker.calls == 1                    # 不可恢复 → 不复检
+        assert not reset.called                      # 不做恢复动作
+        assert result.skipped == 2
+        assert agent.run.call_args_list == []
+        assert "不做自动恢复" in caplog.text
+        assert "跳过全部用例" in caplog.text
+
+    def test_recovery_failure_still_blocks(self, caplog):
+        """恢复后复检仍未就绪：照旧拦截，真坏的设备不能放行。"""
+        suite = _make_suite()
+        agent = _make_agent()
+        checker = _FakeReadinessChecker(
+            _readiness_result(ready=False, classification=DEVICE_LOCKED)
+        )
+        runner = _readiness_runner(checker, agent)
+        runner._reset_to_home = MagicMock()
+
+        with patch("autoglm_test.runner.TestCaseLoader") as MockLoader:
+            MockLoader.return_value.load_suite.return_value = suite
+            with caplog.at_level("WARNING"):
+                result = runner.run_suite("fake_path.yaml")
+
+        assert result.skipped == 2
+        assert agent.run.call_args_list == []
+        assert "设备恢复后仍未就绪" in caplog.text
+        assert "跳过全部用例" in caplog.text
+
+    def test_recovery_action_exception_does_not_crash_suite(self, caplog):
+        """恢复动作抛异常也不能让整套崩掉：仍走复检，由复检定结论。"""
+        suite = _make_suite()
+        checker = _SequenceReadinessChecker(
+            _readiness_result(ready=False, classification=DEVICE_LOCKED),
+            _readiness_result(ready=True, classification=DEVICE_READY),
+        )
+        runner = _readiness_runner(checker)
+        # 只让"恢复"那一次抛异常；后续每条用例前的归位照常成功
+        # （真实 _reset_to_home 内部自己吞异常，不会抛到外面）
+        runner._reset_to_home = MagicMock(side_effect=[RuntimeError("adb boom"), None, None])
+
+        with patch("autoglm_test.runner.TestCaseLoader") as MockLoader:
+            MockLoader.return_value.load_suite.return_value = suite
+            with caplog.at_level("WARNING"):
+                result = runner.run_suite("fake_path.yaml")
+
+        assert "设备恢复动作失败" in caplog.text
+        assert result.passed == 2          # 复检就绪 → 照常执行
+
+    def test_recheck_exception_keeps_original_verdict(self, caplog):
+        """复检本身异常：保留首检结论（拦截），不能因复检挂了就放行。"""
+        suite = _make_suite()
+        agent = _make_agent()
+
+        class _RecheckBoom:
+            def __init__(self):
+                self.calls = 0
+
+            def check(self):
+                self.calls += 1
+                if self.calls == 1:
+                    return _readiness_result(ready=False, classification=DEVICE_LOCKED)
+                raise RuntimeError("recheck boom")
+
+        runner = _readiness_runner(_RecheckBoom(), agent)
+        runner._reset_to_home = MagicMock()
+
+        with patch("autoglm_test.runner.TestCaseLoader") as MockLoader:
+            MockLoader.return_value.load_suite.return_value = suite
+            with caplog.at_level("WARNING"):
+                result = runner.run_suite("fake_path.yaml")
+
+        assert "设备就绪复检异常" in caplog.text
+        assert result.skipped == 2
+        assert agent.run.call_args_list == []
+
+    def test_recovery_is_recorded_in_diagnostic_raw(self):
+        """恢复过程要留档：只看最终 DEVICE_READY 看不出中间被救过一次。"""
+        suite = _make_suite()
+        checker = _SequenceReadinessChecker(
+            _readiness_result(ready=False, classification=DEVICE_LOCKED),
+            _readiness_result(ready=True, classification=DEVICE_READY),
+        )
+        runner = _readiness_runner(checker)
+        runner._reset_to_home = MagicMock()
+
+        with patch("autoglm_test.runner.TestCaseLoader") as MockLoader:
+            MockLoader.return_value.load_suite.return_value = suite
+            runner.run_suite("fake_path.yaml")
+
+        recovery = runner._device_readiness_result.raw["recovery"]
+        assert recovery["attempted"] is True
+        assert recovery["classification_before"] == DEVICE_LOCKED
+        assert recovery["classification_after"] == DEVICE_READY
+        assert recovery["recovered"] is True
+
+    def test_ready_device_skips_recovery_entirely(self):
+        """首检就绪：不做任何恢复动作、不复检（不给正常路径加开销）。"""
+        suite = _make_suite()
+        checker = _FakeReadinessChecker(
+            _readiness_result(ready=True, classification=DEVICE_READY)
+        )
+        runner = _readiness_runner(checker)
+        reset = MagicMock()
+        runner._reset_to_home = reset
+
+        with patch("autoglm_test.runner.TestCaseLoader") as MockLoader:
+            MockLoader.return_value.load_suite.return_value = suite
+            runner.run_suite("fake_path.yaml")
+
+        assert checker.calls == 1
+        # 用例前归位仍会各跑一次，但恢复路径本身不该额外触发
+        assert "recovery" not in (runner._device_readiness_result.raw or {})

@@ -68,6 +68,9 @@
             </div>
         </div>
         <div class="case-details" style="display: none;">
+            {% if case.skip_reason %}
+            <p>跳过原因: {{ case.skip_reason }}</p>
+            {% endif %}
             {% for sr in case.step_results %}
             <div class="step">
                 <div class="step-action">步骤 {{ loop.index }}: {{ sr.step.action }}</div>

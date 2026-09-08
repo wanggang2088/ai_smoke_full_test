@@ -4219,3 +4219,82 @@ class TestRunSuiteReadinessRecovery:
         assert checker.calls == 1
         # 用例前归位仍会各跑一次，但恢复路径本身不该额外触发
         assert "recovery" not in (runner._device_readiness_result.raw or {})
+
+
+class TestExplicitPlatformSkip:
+    @staticmethod
+    def case():
+        return TestCase(
+            id="SF-202608-515464-01", name="platform gate",
+            steps=[TestStep(action="business")],
+            setup=[TestStep(action="setup")], teardown=[TestStep(action="teardown")],
+            platform_branches=[
+                PlatformBranch("MTK", {"chip": "MTK"}, [TestStep(action="business")]),
+                PlatformBranch("unsupported", {}, skip=True, skip_reason="MTK only"),
+            ], default_branch="unsupported",
+        )
+
+    @pytest.mark.parametrize("chip", ["unknown", "高通", "展锐"])
+    def test_skip_before_any_case_side_effect(self, chip):
+        runner = _make_runner()
+        runner._read_device_fingerprint = MagicMock(return_value=DeviceFingerprint("XOS", chip))
+        for name in ("_run_setup", "_run_teardown", "_reset_to_home", "_execute_step", "_evaluate_spd_gate"):
+            setattr(runner, name, MagicMock(side_effect=AssertionError(name)))
+        result = runner.run_case(self.case())
+        assert result.status == CaseStatus.SKIPPED
+        assert result.step_results == []
+        assert result.skip_reason == "MTK only"
+        runner.screen_record_manager.start.assert_not_called()
+        runner.agent.run.assert_not_called()
+
+    def test_mtk_and_empty_steps_compatibility(self):
+        from autoglm_test.runner import select_platform_branch
+        case = self.case()
+        fp = DeviceFingerprint("XOS", "MTK")
+        assert select_platform_branch(case, fp).label == "MTK"
+        assert select_branch(case, fp) == case.steps
+        case.platform_branches[0].steps = []
+        assert select_branch(case, fp) is case.steps
+        assert not select_platform_branch(case, fp).skip
+        assert select_branch(case, DeviceFingerprint()) is case.steps
+
+    @pytest.mark.parametrize("mixed", [False, True])
+    def test_suite_lifecycle(self, mixed):
+        case = self.case()
+        suite = TestSuite(name="gate", cases=[case], setup=[TestStep(action="suite setup")], teardown=[TestStep(action="suite teardown")])
+        if mixed:
+            suite.cases.append(TestCase(id="other", name="other", steps=[TestStep(action="normal")]))
+        runner = _make_runner()
+        runner._read_device_fingerprint = MagicMock(return_value=DeviceFingerprint())
+        runner._execute_step = MagicMock(return_value=StepResult(step=TestStep(action="ok"), status=StepStatus.PASSED, duration=0, agent_steps=0))
+        runner._generate_report = MagicMock()
+        runner._finalize_diagnostics = MagicMock()
+        with patch("autoglm_test.runner.TestCaseLoader.load_suite", return_value=suite):
+            result = runner.run_suite("unused.yaml")
+        assert result.case_results[0].status == CaseStatus.SKIPPED
+        actions = [c.args[0].action for c in runner._execute_step.call_args_list]
+        assert ("suite setup" in actions) is mixed
+        assert ("suite teardown" in actions) is mixed
+        if not mixed:
+            assert actions == []
+
+    @pytest.mark.parametrize("value", ["true", "false", 0, 1, None, [], {}])
+    def test_loader_rejects_non_boolean(self, value):
+        from autoglm_test.loader import TestCaseLoader
+        from autoglm_test.exceptions import SuiteLoadError
+        with pytest.raises(SuiteLoadError, match="skip"):
+            TestCaseLoader()._parse_platform_branches([{"label": "skip", "skip": value}], "id")
+
+    @pytest.mark.parametrize("value", ["", "  ", None, 1])
+    def test_loader_rejects_empty_reason(self, value):
+        from autoglm_test.loader import TestCaseLoader
+        from autoglm_test.exceptions import SuiteLoadError
+        with pytest.raises(SuiteLoadError, match="skip_reason"):
+            TestCaseLoader()._parse_platform_branches([{"skip": True, "skip_reason": value}], "id")
+
+    def test_loader_defaults(self):
+        from autoglm_test.loader import TestCaseLoader
+        branches = TestCaseLoader()._parse_platform_branches([{}, {"skip": True}], "id")
+        assert branches[0].skip is False
+        assert branches[1].skip is True
+        assert branches[1].skip_reason.strip()

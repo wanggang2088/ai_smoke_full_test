@@ -162,10 +162,15 @@ def select_branch(case: TestCase, fingerprint: DeviceFingerprint | Any) -> list[
     Returns:
         应执行的 TestStep 列表。
     """
+    branch = select_platform_branch(case, fingerprint)
+    return (branch.steps or case.steps) if branch is not None else case.steps
+
+
+def select_platform_branch(case: TestCase, fingerprint: DeviceFingerprint | Any):
+    """Return the selected branch object, preserving legacy scoring and ties."""
     branches = getattr(case, "platform_branches", None) or []
     if not branches:
-        # 无分支 → 既有行为，完全兼容
-        return case.steps
+        return None
 
     fp_brand_os = getattr(fingerprint, "brand_os", "unknown")
     fp_chip = getattr(fingerprint, "chip", "unknown")
@@ -188,10 +193,10 @@ def select_branch(case: TestCase, fingerprint: DeviceFingerprint | Any) -> list[
         if default_label is not None:
             for branch in branches:
                 if getattr(branch, "label", None) == default_label:
-                    return branch.steps or case.steps
-        return case.steps
+                    return branch
+        return None
 
-    return best.steps or case.steps
+    return best
 
 
 
@@ -2627,6 +2632,19 @@ class TestRunner:
             finished_at=finished_at,
         )
 
+    def _evaluate_platform_gate(self, case: TestCase) -> CaseResult | None:
+        if not case.platform_branches:
+            return None
+        branch = select_platform_branch(case, self._read_device_fingerprint())
+        if branch is None or not branch.skip:
+            return None
+        now = datetime.now()
+        return CaseResult(
+            case=case, status=CaseStatus.SKIPPED, step_results=[], duration=0.0,
+            started_at=now, finished_at=now,
+            skip_reason=branch.skip_reason.strip() or "当前设备不支持此平台分支",
+        )
+
     def run_case(self, case: TestCase) -> CaseResult:
         """执行单个测试用例。
 
@@ -2643,6 +2661,9 @@ class TestRunner:
         Returns:
             CaseResult 包含用例状态、步骤结果和耗时。
         """
+        platform_result = self._evaluate_platform_gate(case)
+        if platform_result is not None:
+            return platform_result
         spd_result = self._evaluate_spd_gate(case)
         if spd_result is not None:
             return spd_result
@@ -2962,8 +2983,13 @@ class TestRunner:
         #    直接复用；支持的用例仍由 run_case 在执行前再次走实例内缓存的门控路径。
         spd_gate_results: dict[str, CaseResult] = {}
         executable_cases: list[TestCase] = []
+        platform_skip_count = 0
         for case in cases:
-            spd_result = self._evaluate_spd_gate(case)
+            spd_result = self._evaluate_platform_gate(case)
+            if spd_result is not None:
+                platform_skip_count += 1
+            else:
+                spd_result = self._evaluate_spd_gate(case)
             if spd_result is None:
                 executable_cases.append(case)
             else:
@@ -3040,8 +3066,9 @@ class TestRunner:
                         stopped = True
 
         finally:
-            # 6. 套件级 teardown 始终执行 (需求 4.3)
-            for step in suite.teardown:
+            # Explicit platform-only skips never enter the business lifecycle.
+            all_platform_skipped = bool(cases) and platform_skip_count == len(cases)
+            for step in [] if all_platform_skipped else suite.teardown:
                 try:
                     self._execute_step(step)
                 except Exception as exc:

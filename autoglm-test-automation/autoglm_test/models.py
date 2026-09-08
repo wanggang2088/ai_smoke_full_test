@@ -100,6 +100,8 @@ class PlatformBranch:
     label: str                                       # 品牌/平台标识，如 HIOS / XOS
     match: dict = field(default_factory=dict)        # 匹配条件，如 {"brand_os": "HIOS", "chip": "any"}
     steps: list[TestStep] = field(default_factory=list)  # 该分支的步骤序列
+    skip: bool = False
+    skip_reason: str = "当前设备不支持此平台分支"
 
 
 @dataclass

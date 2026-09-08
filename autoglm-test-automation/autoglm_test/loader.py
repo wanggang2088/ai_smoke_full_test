@@ -498,10 +498,17 @@ class TestCaseLoader:
                     f"用例 '{case_id}' 分支 '{label}' 的 'match' 必须是字典"
                 )
 
+            skip = raw_branch.get("skip", False)
+            if type(skip) is not bool:
+                raise SuiteLoadError(f"用例 '{case_id}' 分支 '{label}' 的 'skip' 必须是布尔值")
+            skip_reason = raw_branch.get("skip_reason", "当前设备不支持此平台分支")
+            if not isinstance(skip_reason, str) or not skip_reason.strip():
+                raise SuiteLoadError(f"用例 '{case_id}' 分支 '{label}' 的 'skip_reason' 必须是非空字符串")
             branch_steps = self._parse_steps(raw_branch.get("steps", []))
 
             branches.append(
-                PlatformBranch(label=label, match=dict(match), steps=branch_steps)
+                PlatformBranch(label=label, match=dict(match), steps=branch_steps,
+                               skip=skip, skip_reason=skip_reason.strip())
             )
         return branches
 

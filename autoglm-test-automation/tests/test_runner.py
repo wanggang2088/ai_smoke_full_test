@@ -200,7 +200,8 @@ class TestExecuteStepCallsAgent:
 
         runner._execute_step(step)
 
-        agent.run.assert_called_once_with("点击搜索框")
+        agent.run.assert_called_once()
+        assert agent.run.call_args.args[0].startswith("点击搜索框\n[单步约束]")
 
     def test_result_status_passed_on_success(self):
         """操作成功时，步骤状态应为 PASSED。"""
@@ -664,7 +665,7 @@ class TestRunCaseSuccessful:
         call_order = []
 
         def track_run(action):
-            call_order.append(action)
+            call_order.append(action.split("\n[单步约束]", 1)[0])
             return AgentResult(steps=1)
 
         agent = _make_agent(side_effect=track_run)
@@ -776,7 +777,7 @@ class TestTeardownAlwaysRuns:
         call_order = []
 
         def track(action):
-            call_order.append(action)
+            call_order.append(action.split("\n[单步约束]", 1)[0])
             return AgentResult(steps=1)
 
         agent = _make_agent(side_effect=track)
@@ -795,8 +796,8 @@ class TestTeardownAlwaysRuns:
         call_order = []
 
         def track(action):
-            call_order.append(action)
-            if action == "fail_step":
+            call_order.append(action.split("\n[单步约束]", 1)[0])
+            if action.split("\n[单步约束]", 1)[0] == "fail_step":
                 raise RuntimeError("fail")
             return AgentResult(steps=1)
 
@@ -816,7 +817,7 @@ class TestTeardownAlwaysRuns:
         call_order = []
 
         def track(action):
-            call_order.append(action)
+            call_order.append(action.split("\n[单步约束]", 1)[0])
             if "setup" in action:
                 raise RuntimeError("setup fail")
             return AgentResult(steps=1)
@@ -843,8 +844,8 @@ class TestStepFailureTerminates:
         executed = []
 
         def track(action):
-            executed.append(action)
-            if action == "step2":
+            executed.append(action.split("\n[单步约束]", 1)[0])
+            if action.split("\n[单步约束]", 1)[0] == "step2":
                 raise RuntimeError("fail")
             return AgentResult(steps=1)
 
@@ -895,7 +896,7 @@ class TestStepFailedMeansCaseFailed:
     def test_step_error_means_case_error(self):
         """步骤 ERROR 时用例应为 ERROR。"""
         def fail_second(action):
-            if action == "s2":
+            if action.split("\n[单步约束]", 1)[0] == "s2":
                 raise RuntimeError("error")
             return AgentResult(steps=1)
 
@@ -939,8 +940,8 @@ class TestRetryLogic:
         call_order = []
 
         def track(action):
-            call_order.append(action)
-            if action == "main" and attempt["n"] == 0:
+            call_order.append(action.split("\n[单步约束]", 1)[0])
+            if action.split("\n[单步约束]", 1)[0] == "main" and attempt["n"] == 0:
                 attempt["n"] += 1
                 raise RuntimeError("first attempt fail")
             return AgentResult(steps=1)
@@ -968,7 +969,7 @@ class TestRetryLogic:
         attempt = {"n": 0}
 
         def fail_then_pass(action):
-            if action == "main" and attempt["n"] == 0:
+            if action.split("\n[单步约束]", 1)[0] == "main" and attempt["n"] == 0:
                 attempt["n"] += 1
                 raise RuntimeError("fail first")
             return AgentResult(steps=1)
@@ -1073,7 +1074,8 @@ class TestSpdFeatureGate:
         result = runner.run_case(case)
 
         assert result.status == CaseStatus.PASSED
-        agent.run.assert_called_once_with("步骤1")
+        agent.run.assert_called_once()
+        assert agent.run.call_args.args[0].startswith("步骤1\n[单步约束]")
 
 
 # ---------------------------------------------------------------------------
@@ -1229,7 +1231,7 @@ class TestSuiteTeardownAlwaysRuns:
             runner.run_suite("fake_path.yaml")
 
         # teardown step 的 action 应该被调用
-        actions = [c.args[0] for c in agent.run.call_args_list]
+        actions = [c.args[0].split("\n[单步约束]", 1)[0] for c in agent.run.call_args_list]
         assert "suite teardown" in actions
 
     def test_teardown_runs_on_setup_failure(self):
@@ -1247,7 +1249,7 @@ class TestSuiteTeardownAlwaysRuns:
         def side_effect(action):
             nonlocal call_count
             call_count += 1
-            if action == "suite setup":
+            if action.split("\n[单步约束]", 1)[0] == "suite setup":
                 raise RuntimeError("setup failed")
             return AgentResult(steps=1)
 
@@ -1259,7 +1261,7 @@ class TestSuiteTeardownAlwaysRuns:
             runner.run_suite("fake_path.yaml")
 
         # agent.run 应被调用至少 2 次（setup + teardown）
-        actions = [c.args[0] for c in agent.run.call_args_list]
+        actions = [c.args[0].split("\n[单步约束]", 1)[0] for c in agent.run.call_args_list]
         assert "suite teardown" in actions
 
     def test_teardown_runs_on_case_failure(self):
@@ -1275,7 +1277,7 @@ class TestSuiteTeardownAlwaysRuns:
         )
 
         def side_effect(action):
-            if action == "will fail":
+            if action.split("\n[单步约束]", 1)[0] == "will fail":
                 raise RuntimeError("case failed")
             return AgentResult(steps=1)
 
@@ -1286,7 +1288,7 @@ class TestSuiteTeardownAlwaysRuns:
             MockLoader.return_value.load_suite.return_value = suite
             runner.run_suite("fake_path.yaml")
 
-        actions = [c.args[0] for c in agent.run.call_args_list]
+        actions = [c.args[0].split("\n[单步约束]", 1)[0] for c in agent.run.call_args_list]
         assert "suite teardown" in actions
 
 
@@ -1308,7 +1310,7 @@ class TestStopOnFailure:
         suite = _make_suite(cases=[case1, case2, case3])
 
         def side_effect(action):
-            if action == "will fail":
+            if action.split("\n[单步约束]", 1)[0] == "will fail":
                 raise RuntimeError("fail")
             return AgentResult(steps=1)
 
@@ -1334,7 +1336,7 @@ class TestStopOnFailure:
         suite = _make_suite(cases=[case1, case2])
 
         def side_effect(action):
-            if action == "will fail":
+            if action.split("\n[单步约束]", 1)[0] == "will fail":
                 raise RuntimeError("fail")
             return AgentResult(steps=1)
 
@@ -1412,7 +1414,7 @@ class TestSuiteResultStatistics:
         suite = _make_suite(cases=[case1, case2, case3])
 
         def side_effect(action):
-            if action == "will fail":
+            if action.split("\n[单步约束]", 1)[0] == "will fail":
                 raise RuntimeError("fail")
             return AgentResult(steps=1)
 
@@ -2825,7 +2827,7 @@ class TestRunCaseBranchIntegration:
         executed = []
 
         def track(action):
-            executed.append(action)
+            executed.append(action.split("\n[单步约束]", 1)[0])
             return AgentResult(steps=1)
 
         agent = _make_agent(side_effect=track)
@@ -2852,7 +2854,7 @@ class TestRunCaseBranchIntegration:
         executed = []
 
         def track(action):
-            executed.append(action)
+            executed.append(action.split("\n[单步约束]", 1)[0])
             return AgentResult(steps=1)
 
         agent = _make_agent(side_effect=track)
@@ -3066,7 +3068,7 @@ def test_replay_mode_calls_step_not_run(tmp_path):
 
     assert result.status == CaseStatus.PASSED
     # 三个普通步骤 → step 调三次，run 一次都没调（不自治、不越权）
-    assert agent.step_calls == [
+    assert [p.split("\n[单步约束]", 1)[0] for p in agent.step_calls] == [
         "点击 Icon Style 进入图标样式设置",
         "选择蓝黄双色作为图标主题色",
         "点击 Apply 应用图标风格设置",
@@ -3104,7 +3106,7 @@ def test_replay_mode_adb_step_still_bypasses_agent(tmp_path, monkeypatch):
 
     assert result.status == CaseStatus.PASSED
     # @adb 步不进 agent，只有自然语言步走 step
-    assert agent.step_calls == ["点击 Icon Style"]
+    assert [p.split("\n[单步约束]", 1)[0] for p in agent.step_calls] == ["点击 Icon Style"]
     assert agent.run_calls == []
 
 
@@ -3122,8 +3124,8 @@ def test_agent_mode_default_still_uses_run(tmp_path):
     result = runner.run_case(case)
 
     assert result.status == CaseStatus.PASSED
-    assert agent.run_calls == ["打开设置完成一系列操作"]
-    assert agent.step_calls == []
+    assert [p.split("\n[单步约束]", 1)[0] for p in agent.run_calls] == ["打开设置完成一系列操作"]
+    assert [p.split("\n[单步约束]", 1)[0] for p in agent.step_calls] == []
 
 
 # ---------------------------------------------------------------------------
@@ -4015,7 +4017,7 @@ class TestSuiteSpdGateOrdering:
             call_order.append("spd")
             or SpdGateResult(SpdGateStatus.SUPPORTED, tuple(required))
         )
-        agent = _make_agent(side_effect=lambda action: call_order.append(action) or AgentResult(steps=1))
+        agent = _make_agent(side_effect=lambda action: call_order.append(action.split("\n[单步约束]", 1)[0]) or AgentResult(steps=1))
         runner = _make_suite_runner(agent=agent)
         runner.spd_feature_gate = gate
 
@@ -4298,3 +4300,172 @@ class TestExplicitPlatformSkip:
         assert branches[0].skip is False
         assert branches[1].skip is True
         assert branches[1].skip_reason.strip()
+
+
+# ---------------------------------------------------------------------------
+# Canonical step contract execution
+# ---------------------------------------------------------------------------
+
+class TestCanonicalStepExecution:
+    def test_observe_only_screenshots_and_judges(self):
+        agent = _make_agent()
+        checker = _make_assertion_checker()
+        mgr = _make_screenshot_manager()
+        runner = _make_runner(agent=agent, checker=checker, screenshot_mgr=mgr)
+
+        result = runner._execute_step(TestStep(
+            action="observe", action_type="observe", assertion="画面可见",
+            assertion_type="visual", screenshot_after=True,
+        ))
+
+        agent.run.assert_not_called()
+        agent.step.assert_not_called()
+        checker.check.assert_called_once_with("abc123", "画面可见")
+        assert result.status == StepStatus.PASSED
+        assert result.action_kind == "observe"
+        assert result.assertion_kind == "visual"
+        assert result.executor == "observe"
+        assert result.judge == "assertion_checker"
+        assert result.fallback_used is False
+
+    def test_explicit_tap_uses_replay_helper(self):
+        runner = _make_runner(agent=_make_agent())
+        runner._run_replay_tap = MagicMock()
+        step = TestStep(
+            action="tap", action_type="tap",
+            action_params={"x": 0.25, "y": 0.5}, screenshot_after=False,
+        )
+
+        result = runner._execute_step(step)
+
+        runner._run_replay_tap.assert_called_once_with([0.25, 0.5], 60, "tap", None)
+        runner.agent.run.assert_not_called()
+        assert result.action_kind == "tap"
+        assert result.executor == "adb_replay"
+
+    def test_explicit_swipe_uses_replay_helper_with_duration(self):
+        runner = _make_runner(agent=_make_agent())
+        runner._run_replay_swipe = MagicMock()
+        step = TestStep(
+            action="swipe", action_type="swipe",
+            action_params={"x1": 0.1, "y1": 0.8, "x2": 0.9, "y2": 0.2, "duration_ms": 450},
+            screenshot_after=False,
+        )
+
+        result = runner._execute_step(step)
+
+        runner._run_replay_swipe.assert_called_once_with(
+            [0.1, 0.8, 0.9, 0.2, 450], 60, "swipe", None
+        )
+        runner.agent.run.assert_not_called()
+        assert result.action_kind == "swipe"
+        assert result.executor == "adb_replay"
+
+    def test_explicit_text_uses_adb_input_not_agent(self):
+        runner = _make_runner(agent=_make_agent())
+        runner._input_text = MagicMock()
+        step = TestStep(
+            action="text", action_type="text",
+            action_params={"text": "hello world"}, screenshot_after=False,
+        )
+
+        result = runner._execute_step(step)
+
+        runner._input_text.assert_called_once_with("hello world", 60, "text")
+        runner.agent.run.assert_not_called()
+        assert result.action_kind == "text"
+        assert result.executor == "adb"
+
+    def test_explicit_agent_receives_contract_prompt(self):
+        agent = _make_agent()
+        runner = _make_runner(agent=agent)
+        step = TestStep(
+            action="打开设置", action_type="agent",
+            action_params={"target": "设置页面"}, screenshot_after=False,
+        )
+
+        runner._execute_step(step)
+
+        prompt = agent.run.call_args.args[0]
+        assert prompt.startswith("打开设置")
+        assert "[单步约束]" in prompt
+        assert "设置页面" in prompt
+
+    @pytest.mark.parametrize("assertion, assertion_type, helper, judge", [
+        ("@adb:shell true", "cmd", "_run_cmd_assertion", "adb"),
+        ("@luma:region=full,matcher=absolute,threshold=0.5", "luma", "_run_luma_assertion", "luma"),
+    ])
+    def test_deterministic_assertion_selects_canonical_helper(
+        self, assertion, assertion_type, helper, judge
+    ):
+        runner = _make_runner(agent=_make_agent())
+        expected = AssertResult(True, assertion, "ok", 1.0)
+        setattr(runner, helper, MagicMock(return_value=expected))
+        step = TestStep(
+            action="observe", action_type="observe", assertion=assertion,
+            assertion_type=assertion_type, screenshot_after=False,
+        )
+
+        result = runner._execute_step(step)
+
+        getattr(runner, helper).assert_called_once_with(step)
+        assert result.assertion_kind == assertion_type
+        assert result.judge == judge
+
+    def test_none_assertion_does_not_call_checker(self):
+        checker = _make_assertion_checker()
+        runner = _make_runner(agent=_make_agent(), checker=checker)
+        step = TestStep(
+            action="observe", action_type="observe", assertion_type="none",
+            assertion=None, screenshot_after=False,
+        )
+
+        result = runner._execute_step(step)
+
+        checker.check.assert_not_called()
+        assert result.assertion_kind == "none"
+        assert result.judge is None
+
+
+@pytest.mark.parametrize("mode", ["agent", "replay"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_loaded_yaml_action_prompt_contract(tmp_path, monkeypatch, mode, explicit):
+    import yaml
+    from autoglm_test.loader import TestCaseLoader
+    action = "滚动查找目标并点击打开"
+    step = {"action": action, "screenshot_after": False}
+    if explicit:
+        step["action_type"] = "agent"
+    raw = {"id": "SF-202601-100001-01", "name": "prompt", "exec_mode": mode,
+           "setup": [{"action": "确认权限", "screenshot_after": False}], "steps": [step]}
+    path = tmp_path / "case.yaml"
+    path.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+    case = TestCaseLoader().load_case(str(path))
+    agent = _ReplayAgent()
+    runner = _make_replay_runner(agent, tmp_path)
+    monkeypatch.setattr("autoglm_test.runner.subprocess.run", lambda *a, **k: pytest.fail("device access"))
+    result = runner.run_case(case)
+    assert result.status == CaseStatus.PASSED
+    prompts = agent.run_calls if mode == "agent" else agent.step_calls
+    assert len(prompts) == 2
+    assert prompts[-1].startswith(action + "\n[单步约束]")
+    assert prompts[-1].count("[单步约束]") == 1
+    assert "允许 finish" in prompts[-1]
+    assert "查找、滚动" in prompts[-1]
+    assert "禁止替后续步骤操作" in prompts[-1]
+    assert case.steps[0].action == action
+    assert result.step_results[-1].step.action == action
+    assert not (agent.step_calls if mode == "agent" else agent.run_calls)
+
+
+@pytest.mark.parametrize("mode", ["agent", "replay"])
+def test_vision_fallback_uses_current_step_prompt(tmp_path, mode):
+    agent = _ReplayAgent()
+    runner = _make_replay_runner(agent, tmp_path)
+    runner.assertion_checker = _make_assertion_checker()
+    step = TestStep(action="点击目标", assertion="目标可见", screenshot_after=False)
+    runner._run_vision_fallback(step, mode)
+    prompts = agent.run_calls if mode == "agent" else agent.step_calls
+    assert len(prompts) == 1
+    assert "允许 finish" in prompts[0]
+    assert step.action == "点击目标"

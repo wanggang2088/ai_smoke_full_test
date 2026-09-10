@@ -264,3 +264,44 @@ class TestJsonStatistics:
         reporter.generate(sr)
         data = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
         assert data["total"] == data["passed"] + data["failed"] + data["error"] + data["skipped"]
+
+
+class TestStepContractReportFields:
+    def test_contract_fields_are_serialized(self, tmp_path):
+        step = TestStep(
+            action="点击按钮",
+            assertion="按钮已显示",
+            action_type="agent",
+            assertion_type="vision",
+        )
+        result = StepResult(
+            step=step,
+            status=StepStatus.PASSED,
+            duration=0.1,
+            agent_steps=1,
+            action_kind="agent",
+            assertion_kind="vision",
+            executor="phone_agent",
+            judge="assertion_checker",
+            fallback_used=True,
+        )
+        data = TestReporter._step_result_to_dict(result)
+        assert data["action_kind"] == "agent"
+        assert data["assertion_kind"] == "vision"
+        assert data["executor"] == "phone_agent"
+        assert data["judge"] == "assertion_checker"
+        assert data["fallback_used"] is True
+
+    def test_legacy_step_result_keeps_compatible_defaults(self):
+        result = StepResult(
+            step=TestStep(action="点击"),
+            status=StepStatus.PASSED,
+            duration=0,
+            agent_steps=0,
+        )
+        data = TestReporter._step_result_to_dict(result)
+        assert data["action_kind"] == "agent"
+        assert data["assertion_kind"] == "none"
+        assert data["executor"] is None
+        assert data["judge"] is None
+        assert data["fallback_used"] is False

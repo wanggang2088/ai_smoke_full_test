@@ -446,17 +446,14 @@ class TestWaitForDevice:
         mock_proc.communicate = AsyncMock(
             side_effect=asyncio.TimeoutError()
         )
-        mock_proc.kill = AsyncMock()
+        mock_proc.kill = MagicMock()
 
         with patch(
             "asyncio.create_subprocess_shell",
             new_callable=AsyncMock,
             return_value=mock_proc,
-        ), patch(
-            "asyncio.wait_for",
-            side_effect=asyncio.TimeoutError(),
         ):
-            result = await wait_for_device("ABC123", timeout=1)
+            result = await wait_for_device("ABC123", timeout=0.01)
             assert result is False
 
     @pytest.mark.asyncio

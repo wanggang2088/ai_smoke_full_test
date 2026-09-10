@@ -178,8 +178,9 @@ def test_lint_case_checks_setup_and_teardown():
     fields = {i.field for i in issues}
     assert "setup[].assertion" in fields
     assert "teardown[].assertion" in fields
-    # setup/teardown 不带 step 序号
-    assert all(i.step_index == -1 for i in issues if i.field != "steps[].assertion")
+    # Each phase now has its own stable, zero-based step location.
+    assert all(i.step_index == 0 for i in issues)
+    assert {i.phase for i in issues} == {"setup", "teardown"}
 
 
 def test_lint_cases_counts_and_summary():
@@ -445,3 +446,50 @@ def test_uses_window_focus_helper():
     assert not L.uses_window_focus("页面标题为 Search Settings")
     assert not L.uses_window_focus("")
     assert not L.uses_window_focus(None)
+
+
+def test_structured_loader_warnings_all_phases_and_branches():
+    from autoglm_test.loader import TestCaseLoader
+    loader = TestCaseLoader()
+    raw = {"id": "C1", "name": "diagnostics"}
+    for phase in ("precondition", "setup", "steps", "teardown"):
+        raw[phase] = [{"action": "重启手机", "assertion": ONLINE_BAD}]
+    raw["platform_branches"] = [{"label": "XOS", "match": {"brand_os": "XOS"},
+                                 "steps": [{"action": "重启手机", "assertion": ONLINE_BAD}]}]
+    case = loader._parse_case(raw)
+    issues = loader.warning_issues(case)
+    physical = [i for i in issues if i.rule == "physical_action"]
+    assert len(physical) == 5
+    assert {i.phase for i in physical} == {"precondition", "setup", "steps", "teardown"}
+    assert physical[-1].branch_index == 0
+    assert physical[-1].branch_label == "XOS"
+    assert all(i.case_id == "C1" and i.step_index == 0 for i in physical)
+    assert any(i.rule == L.RULE_OPEN_ENUMERATION for i in issues)
+    assert loader.warnings(case) == [i.describe() for i in issues]
+    assert all(isinstance(w, str) for w in loader.warnings(case))
+    report = L.lint_cases([raw])
+    assert report.checked == 5
+    assert any(i.branch_label == "XOS" for i in report.issues)
+
+
+@pytest.mark.parametrize("action", ["不要返回", "无需重启", "保持当前页，不要回桌面",
+                                    "点击并排按钮", "滚动查找目标并点击", "观察页面，不要旋转"])
+def test_action_warning_negative_examples(action):
+    assert L.lint_step_action({"action": action}) == []
+
+
+@pytest.mark.parametrize("action", ["重启手机", "不要返回，然后重启手机"])
+def test_action_warning_positive_physical(action):
+    assert "physical_action" in {i.rule for i in L.lint_step_action({"action": action})}
+
+
+@pytest.mark.parametrize("assertion,bad", [("当前是桌面", False),
+    ("已退出设置，当前为桌面", False), ("无需滚动后查找，当前是桌面", False),
+    ("滚动后列表显示底部结果", True), ("成功进入设置主界面", True)])
+def test_home_result_warning(assertion, bad):
+    issues = L.lint_step_action({"action": "@adb:home", "assertion": assertion})
+    assert bool(issues) is bad
+
+
+def test_no_scroll_warning_for_negation():
+    assert L.RULE_NEEDS_SCROLL not in {i.rule for i in L.lint_assertion("无需全部显示")}

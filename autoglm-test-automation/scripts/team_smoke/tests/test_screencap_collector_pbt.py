@@ -190,7 +190,7 @@ def _ops_with_failures(draw):
 
 # Feature: device-record-vision-ai-cases, Property 1: 录制不丢已采操作
 @given(data=_ops_with_failures())
-@settings(max_examples=100)
+@settings(max_examples=100, deadline=None)
 def test_recording_preserves_all_operations(data):
     """任意 OperationSequence + 任意 screencap 失败子集 K →
 

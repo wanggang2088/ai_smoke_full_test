@@ -127,6 +127,7 @@ class FlashResult:
 
 @dataclass
 class TestResult:
+    __test__ = False
     """单台设备冒烟测试结果
 
     Attributes:

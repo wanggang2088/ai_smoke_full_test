@@ -37,6 +37,7 @@ class CaseStatus(Enum):
 
 @dataclass
 class TestStep:
+    __test__ = False
     """单个测试步骤"""
     action: str                          # 自然语言操作描述
     assertion: str | None = None         # 自然语言断言（可选）
@@ -87,6 +88,11 @@ class TestStep:
     # 对 replay_swipe：另外把 y 强制取锚点控件的中心 y、x 夹到控件横向范围内 ——
     # 滑块这类控件的 x 是边距撑满的（比例稳定），y 才是随整页纵向布局漂移的那一维。
     replay_anchor: str | None = None
+    # ---- 可选步骤契约（缺省 None，旧 YAML/构造调用保持原行为）----
+    action_type: str | None = None
+    action_params: dict[str, Any] = field(default_factory=dict)
+    assertion_type: str | None = None
+    assertion_params: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -106,6 +112,7 @@ class PlatformBranch:
 
 @dataclass
 class TestCase:
+    __test__ = False
     """测试用例"""
     id: str
     name: str
@@ -119,7 +126,7 @@ class TestCase:
     # ---- 方案 B 平台分支扩展（可选，缺省时与单平台普通用例行为完全一致）----
     platform_branches: list[PlatformBranch] = field(default_factory=list)  # 空 = 单平台普通用例
     default_branch: str | None = None    # 无匹配分支时的降级分支 label
-    # ---- 执行模式（录制反推用例逐步回放，缺省 agent 即既有自治模式）----
+    # ---- 执行模式（录制反推用例逐步回放，缺省 agent 即既有自治模式）----  
     # "agent"  : 每步把 action 当高层任务交 PhoneAgent.run 自治多步执行（默认，向后兼容）。
     # "replay" : 录制类用例逐步回放——每步只让 agent 看当前屏执行一个原子动作（PhoneAgent.step）
     #            就交回 runner，不自行多步/不提前 finish，避免越权破坏录制步骤序列。
@@ -162,6 +169,7 @@ class TestCase:
 
 @dataclass
 class TestSuite:
+    __test__ = False
     """测试套件"""
     name: str
     cases: list[TestCase]
@@ -216,6 +224,14 @@ class StepResult:
     # 步骤级诊断分类（如 STEP_TIMEOUT_THREAD_ALIVE / STEP_TIMEOUT_THREAD_STOPPED）；
     # 超时清理后由 runner 填入，供报告下钻区分"线程已停"与"线程仍活"。
     diagnostic: dict[str, Any] | None = None
+    # Optional contract metadata for downstream diagnostics/reporting.
+    metadata: dict[str, Any] | None = None
+    # Stable execution classification; defaults preserve legacy StepResult construction.
+    action_kind: str | None = None
+    assertion_kind: str | None = None
+    executor: str | None = None
+    judge: str | None = None
+    fallback_used: bool = False
 
 
 @dataclass
@@ -231,6 +247,9 @@ class CaseResult:
     # **必须有这个字段**：前置门不满足会产生成批的 skipped（如"非 OP 市场 11 条全跳"），
     # 报告里只显示 skipped 数字的话，研发看不出是"条件不成立"还是"框架没跑起来"。
     skip_reason: str = ""
+    # Duplicate IDs remain unchanged; these fields identify the execution instance.
+    duplicate_case_id: bool = False
+    duplicate_occurrence: int | None = None
 
 
 @dataclass

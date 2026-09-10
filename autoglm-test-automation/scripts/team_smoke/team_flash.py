@@ -582,14 +582,23 @@ async def _setup_adb_keyboard(serial: str, work_dir: Path | None = None) -> bool
 
     ADB_KB_PACKAGE = "com.android.adbkeyboard/.AdbIME"
 
-    # APK 固定在 work_dir 下
-    if not work_dir:
-        logger.warning("[%s] work_dir 未指定，跳过 ADB Keyboard 安装", serial)
-        return False
+    # APK 优先取**框架根目录**下的随仓库版本（scripts/team_smoke/../.. = autoglm-test-automation），
+    # 其次兼容历史上放在 work_dir 的手工副本。
+    #
+    # 为什么改：原来只找 `work_dir / "ADBKeyboard.apk"`，但随仓库分发的那份在框架根，
+    # 且 work/ 整个目录是 gitignore 的 —— 于是这里恒定走"未找到 → 跳过"，
+    # 只留一条 warning，实测本地也从未真正装上过。
+    candidates: list[Path] = [Path(__file__).resolve().parents[2] / "ADBKeyboard.apk"]
+    if work_dir:
+        candidates.append(work_dir / "ADBKeyboard.apk")
 
-    apk_path = work_dir / "ADBKeyboard.apk"
-    if not apk_path.exists():
-        logger.warning("[%s] ADBKeyboard.apk 未找到: %s，跳过输入法设置", serial, apk_path)
+    apk_path = next((p for p in candidates if p.exists()), None)
+    if apk_path is None:
+        logger.warning(
+            "[%s] ADBKeyboard.apk 未找到（查找位置: %s），跳过输入法设置",
+            serial,
+            " | ".join(str(p) for p in candidates),
+        )
         return False
 
     # Step 1: 安装 APK

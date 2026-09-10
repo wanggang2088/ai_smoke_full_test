@@ -26,6 +26,7 @@ from autoglm_test.models import (
 
 
 class TestReporter:
+    __test__ = False
     """测试报告生成器"""
 
     def __init__(self, output_dir: str) -> None:
@@ -117,6 +118,8 @@ class TestReporter:
             # 报告里必须能看出是"条件不成立"还是"框架没跑起来"。
             # 恒定输出该键（空串而非省略），插件/平台侧解析时不必判键是否存在。
             "skip_reason": getattr(case_result, "skip_reason", "") or "",
+            "duplicate_case_id": bool(getattr(case_result, "duplicate_case_id", False)),
+            "duplicate_occurrence": getattr(case_result, "duplicate_occurrence", None),
             "step_results": [
                 TestReporter._step_result_to_dict(sr)
                 for sr in case_result.step_results
@@ -126,6 +129,19 @@ class TestReporter:
     @staticmethod
     def _step_result_to_dict(step_result: StepResult) -> dict:
         """将 StepResult 转换为可序列化的字典"""
+        try:
+            from autoglm_test.step_contract import validate_contract
+            contract = validate_contract(
+                step_result.step.action,
+                step_result.step.assertion,
+                replay_ratio=getattr(step_result.step, "replay_ratio", None),
+                replay_swipe=getattr(step_result.step, "replay_swipe", None),
+            )
+            default_action_kind = contract.action_type
+            default_assertion_kind = contract.assertion_type
+        except (AttributeError, ValueError, TypeError):
+            default_action_kind = None
+            default_assertion_kind = None
         result: dict = {
             "action": step_result.step.action,
             "assertion": step_result.step.assertion,
@@ -134,6 +150,12 @@ class TestReporter:
             "agent_steps": step_result.agent_steps,
             "error_message": step_result.error_message,
             "screenshots": step_result.screenshots,
+            "metadata": step_result.metadata,
+            "action_kind": getattr(step_result, "action_kind", None) or getattr(step_result.step, "action_type", None) or default_action_kind,
+            "assertion_kind": getattr(step_result, "assertion_kind", None) or getattr(step_result.step, "assertion_type", None) or default_assertion_kind,
+            "executor": getattr(step_result, "executor", None),
+            "judge": getattr(step_result, "judge", None),
+            "fallback_used": bool(getattr(step_result, "fallback_used", False)),
         }
         if step_result.assert_result is not None:
             result["assert_result"] = {

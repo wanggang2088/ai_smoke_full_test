@@ -93,11 +93,16 @@ class LintIssue:
     step_index: int = -1        # 0-based；-1 表示非 steps（如 setup/teardown）
     field: str = "assertion"
     text: str = ""
+    phase: str = ""
+    branch_index: int | None = None
+    branch_label: str = ""
 
     def describe(self) -> str:
         loc = self.case_id or "(未知用例)"
+        if self.branch_index is not None:
+            loc += f" platform_branches[{self.branch_index + 1}]({self.branch_label})"
         if self.step_index >= 0:
-            loc = f"{loc} step[{self.step_index + 1}]"
+            loc = f"{loc} {self.phase or 'step'}[{self.step_index + 1}]"
         return f"[{self.rule}] {loc}: {self.message}\n    建议: {self.suggestion}\n    原文: {self.text}"
 
 
@@ -260,12 +265,12 @@ def lint_assertion(
 
     # 规则 3：暗示需要滚动/完整列表 —— 依赖首屏之外的内容，最易假失败
     for word in _SCROLL_HINT_WORDS:
-        if word in stripped:
+        if word in _positive_clauses(stripped):
             _add(
                 RULE_NEEDS_SCROLL,
                 f"含「{word}」，要求校验完整列表或多项同时可见；"
                 "首屏滚动不到的元素会被判否（功能正常也失败）",
-                "改成断言首屏必然可见的单个元素，或用 @adb 读当前 Activity 做确定性校验",
+                "改成断言首屏必然可见的单个元素，或将明确需要的滚动操作独立成步骤",
             )
             break
 
@@ -280,32 +285,65 @@ def lint_assertion(
     return issues
 
 
+def iter_case_steps(case: dict):
+    """Yield stable locations for every authored case step."""
+    for phase in ("precondition", "setup", "steps", "teardown"):
+        for index, step in enumerate(case.get(phase) or []):
+            if isinstance(step, dict):
+                yield phase, None, "", index, step
+    for branch_index, branch in enumerate(case.get("platform_branches") or []):
+        if isinstance(branch, dict):
+            for index, step in enumerate(branch.get("steps") or []):
+                if isinstance(step, dict):
+                    yield "steps", branch_index, str(branch.get("label") or ""), index, step
+
+
+def _positive_clauses(text: str) -> str:
+    # Scope negation to a clause, not the entire instruction.
+    clauses = re.split(r"[，,。；;\n]|然后|并且|但是|但|并(?=点击|返回|重启)", text)
+    return "；".join(c for c in clauses if not re.search(
+        r"不要|无需|不必|不得|禁止|不能|不可|未|没有|不应|不需|勿|don't|do not|without", c, re.I))
+
+
+def lint_step_action(step: dict, *, case_id="", step_index=-1) -> list[LintIssue]:
+    from autoglm_test.step_contract import infer_action_type
+
+    action = str(step.get("action") or "")
+    assertion = str(step.get("assertion") or "")
+    positive = _positive_clauses(action)
+    kind = step.get("action_type") or infer_action_type(action)
+    issues = []
+
+    def add(rule, message, suggestion, field_name="action", text=action):
+        issues.append(LintIssue(rule, message, suggestion, case_id=case_id,
+                                step_index=step_index, field=field_name, text=text))
+
+    if kind == "agent":
+        verbs = re.findall(r"点击|打开|关闭|返回|重启|删除|创建|输入|旋转|唤醒|回桌面", positive)
+        if len(verbs) > 1 and re.search(r"然后|并点击|返回并|[；;]", action):
+            add("compound_action", "action 可能包含多个业务动作", "确认均属于当前目标，否则拆成独立步骤")
+        if re.search(r"回桌面|返回|旋转|重启|唤醒", positive):
+            add("physical_action", "物理操作交给了 agent", "纯物理操作使用已支持的 @adb: 指令，混合操作由研发复核")
+    if step.get("assertion_type") == "none" and assertion:
+        add("assertion_type_mismatch", "assertion 类型与内容不一致", "核对 assertion_type", "assertion", assertion)
+    if action.strip().lower() == "@adb:home" and assertion and not assertion.startswith(("@adb:", "@luma:")):
+        expected = _positive_clauses(assertion)
+        if re.search(r"滚动后|滑动后|已滚动|已滑动|滚动.*(?:结果|底部|顶部)|(?:进入|位于|当前是|当前为)设置(?:主)?(?:界面|页面)", expected):
+            add("action_assertion_mismatch", "home 与断言要求的滚动或页面结果可能错配", "仅断言回桌面结果，业务动作另列步骤", "assertion", assertion)
+    return issues
+
+
 def lint_case(case: dict) -> list[LintIssue]:
-    """检查单条用例（dict 形态，来自 YAML）的所有断言。"""
-    issues: list[LintIssue] = []
-    case_id = str((case or {}).get("id") or "")
-
-    for idx, step in enumerate((case or {}).get("steps") or []):
-        if not isinstance(step, dict):
-            continue
-        issues.extend(
-            lint_assertion(
-                step.get("assertion", ""),
-                case_id=case_id, step_index=idx, field_name="steps[].assertion",
-            )
-        )
-
-    # setup/teardown 的断言可选，同样检查但不带 step 序号
-    for field_name in ("setup", "teardown"):
-        for step in (case or {}).get(field_name) or []:
-            if not isinstance(step, dict):
-                continue
-            issues.extend(
-                lint_assertion(
-                    step.get("assertion", ""),
-                    case_id=case_id, field_name=f"{field_name}[].assertion",
-                )
-            )
+    """Check all case phases and every platform branch, without selecting one."""
+    issues = []
+    for phase, branch, label, index, step in iter_case_steps(case or {}):
+        for issue in lint_assertion(step.get("assertion", ""),
+                                    case_id=str(case.get("id") or ""),
+                                    step_index=index, field_name=f"{phase}[].assertion"):
+            issue.phase = phase
+            issue.branch_index = branch
+            issue.branch_label = label
+            issues.append(issue)
     return issues
 
 
@@ -322,21 +360,18 @@ def _count_assertions(cases: list) -> int:
     for case in cases or []:
         if not isinstance(case, dict):
             continue
-        for key in ("steps", "setup", "teardown"):
-            for step in case.get(key) or []:
-                if not isinstance(step, dict):
-                    continue
-                assertion = str(step.get("assertion") or "").strip()
-                if not assertion:
-                    continue
-                if uses_uiautomator_dump(assertion) or uses_window_focus(assertion):
-                    n += 1
-                    continue
-                if cmd_assertion.is_cmd_assertion(assertion):
-                    continue
-                if luma_assertion.is_luma_assertion(assertion):
-                    continue
+        for _, _, _, _, step in iter_case_steps(case):
+            assertion = str(step.get("assertion") or "").strip()
+            if not assertion:
+                continue
+            if uses_uiautomator_dump(assertion) or uses_window_focus(assertion):
                 n += 1
+                continue
+            if cmd_assertion.is_cmd_assertion(assertion):
+                continue
+            if luma_assertion.is_luma_assertion(assertion):
+                continue
+            n += 1
     return n
 
 

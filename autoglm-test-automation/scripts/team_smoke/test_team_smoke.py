@@ -116,9 +116,7 @@ class TestCheckDeviceHealth:
             proc_mock.communicate.side_effect = asyncio.TimeoutError()
             mock_proc.return_value = proc_mock
 
-            # Patch wait_for to propagate the timeout
-            with patch("asyncio.wait_for", side_effect=asyncio.TimeoutError()):
-                result = await check_device_health(devices)
+            result = await check_device_health(devices)
 
         assert len(result) == 0
 

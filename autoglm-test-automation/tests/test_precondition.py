@@ -86,8 +86,8 @@ def test_failed_precondition_skips_case_not_error():
     calls = []
 
     def track(action):
-        calls.append(action)
-        if action.startswith("@gate"):
+        calls.append(action.split("\n", 1)[0])
+        if action.split("\n", 1)[0].startswith("@gate"):
             raise RuntimeError("@adb 指令失败: returncode=1")
         return AgentResult(steps=1)
 
@@ -143,8 +143,8 @@ def test_multiple_gates_stop_at_first_failure():
     calls = []
 
     def track(action):
-        calls.append(action)
-        if action == "门2":
+        calls.append(action.split("\n", 1)[0])
+        if action.split("\n", 1)[0] == "门2":
             raise RuntimeError("nope")
         return AgentResult(steps=1)
 
@@ -173,7 +173,7 @@ def test_passed_precondition_continues_to_setup_and_steps():
     calls = []
 
     def track(action):
-        calls.append(action)
+        calls.append(action.split("\n", 1)[0])
         return AgentResult(steps=1)
 
     runner = _make_runner(_make_agent(side_effect=track))
@@ -194,7 +194,7 @@ def test_passed_precondition_continues_to_setup_and_steps():
 def test_setup_failure_after_passed_gate_still_errors():
     """门过了但 setup 失败 → 仍然是 ERROR（setup 的语义没被改动）。"""
     def track(action):
-        if action == "setup":
+        if action.startswith("setup"):
             raise RuntimeError("setup 挂了")
         return AgentResult(steps=1)
 

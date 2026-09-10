@@ -457,6 +457,7 @@ class PhoneAgent(Protocol):
 
 
 class TestRunner:
+    __test__ = False
     """测试执行引擎，协调用例加载、执行和报告。"""
 
     def __init__(
@@ -522,6 +523,9 @@ class TestRunner:
         self._device_readiness_result: Any | None = None
         # @case: 用例注册表 {case_id: TestCase}，由 run_suite 加载后填充
         self._case_registry: dict[str, TestCase] = {}
+        self._case_registry_ambiguous: set[str] = set()
+        self._case_registry_by_index: dict[int, TestCase] = {}
+        self._case_instance_meta: dict[int, tuple[str, int | None]] = {}
         # ${SECRETS.x.y} 变量字典，延迟加载
         self._secrets: dict[str, Any] | None = None
         # 当前套件所在目录（用于查找 credentials.yaml）
@@ -592,6 +596,11 @@ class TestRunner:
         返回各步骤结果列表；任一步骤 FAILED/ERROR 时终止后续步骤。
         """
         case_id = action[len(CASE_REF_PREFIX):].strip()
+        if case_id in self._case_registry_ambiguous:
+            raise ValueError(
+                f"@case: 引用的用例 {case_id!r} 存在重复 ID，引用有歧义；"
+                "请改为唯一 ID 后再执行。"
+            )
         sub_case = self._case_registry.get(case_id)
         if sub_case is None:
             raise ValueError(
@@ -666,7 +675,7 @@ class TestRunner:
         return False
 
     def _execute_step(
-        self, step: TestStep, exec_mode: str = "agent", idempotent: bool = False
+        self, step: TestStep, exec_mode: str = "agent", idempotent: bool = False,
     ) -> StepResult:
         """执行单个测试步骤。
 
@@ -691,8 +700,19 @@ class TestRunner:
         Returns:
             StepResult 包含步骤状态、耗时、截图和断言结果。
         """
-        # 凭证变量替换（${SECRETS.x.y}）
-        step = self._resolve_step(step)
+        # Contract metadata is optional; legacy steps retain inferred behavior.
+        from autoglm_test.step_contract import StepContract, contract_prompt, validate_contract
+        contract = validate_contract(
+            step.action, step.assertion,
+            action_type=getattr(step, "action_type", None),
+            action_params=getattr(step, "action_params", None),
+            assertion_type=getattr(step, "assertion_type", None),
+            assertion_params=getattr(step, "assertion_params", None),
+            replay_ratio=getattr(step, "replay_ratio", None), replay_swipe=getattr(step, "replay_swipe", None),
+        )
+        step = replace(step, action_type=contract.action_type, action_params=contract.action_params,
+                       assertion_type=contract.assertion_type, assertion_params=contract.assertion_params)
+        prompt_action = step.action + contract_prompt(contract)
 
         # @case: 子用例内联展开（直接返回，不走后续 agent/adb 分支）
         if step.action.startswith(CASE_REF_PREFIX):
@@ -719,6 +739,22 @@ class TestRunner:
         status = StepStatus.PASSED
         screenshot_diagnosis: dict[str, Any] | None = None
         step_diagnostic: dict[str, Any] | None = None
+        executor = {
+            "adb": "adb",
+            "tap": "adb_replay",
+            "swipe": "adb_replay",
+            "text": "adb",
+            "observe": "observe",
+            "case_ref": "case_ref",
+            "agent": "phone_agent",
+        }.get(contract.action_type, contract.action_type)
+        judge = {
+            "none": None,
+            "cmd": "adb",
+            "luma": "luma",
+            "visual": "assertion_checker",
+        }.get(contract.assertion_type, contract.assertion_type)
+        fallback_used = False
 
         start_time = time.time()
 
@@ -759,11 +795,7 @@ class TestRunner:
             used_replay_tap = False
             replay_ratio = getattr(step, "replay_ratio", None)
             replay_swipe = getattr(step, "replay_swipe", None)
-            is_natural_language = (
-                not step.action.startswith(ADB_SHORTCUT_PREFIX)
-                and not replay_ratio
-                and not replay_swipe
-            )
+            is_natural_language = contract.action_type == "agent"
             # 需求 17：首个自然语言步骤执行前做模型 API 预检；未就绪则本步及后续
             #          自然语言步骤按分类快速失败（ERROR），@adb/坐标步不受影响。
             if is_natural_language and self.api_probe is not None:
@@ -782,38 +814,34 @@ class TestRunner:
                         if self._api_probe_result is not None
                         else None,
                     )
-            if step.action.startswith(ADB_SHORTCUT_PREFIX):
+            if contract.action_type == "adb":
                 agent_steps = self._run_adb_shortcut(step.action, step.timeout)
-            elif replay_ratio:
-                # 坐标优先：把归一化比例坐标还原为当前设备像素直接 adb tap
-                # （同机/同系列一次必中、不调 AI、换分辨率自动缩放）。断言未过再视觉兜底。
-                self._run_replay_tap(
-                    replay_ratio, step.timeout, step.action,
-                    getattr(step, "replay_anchor", None),
-                )
+            elif contract.action_type == "tap":
+                ratio = [contract.action_params["x"], contract.action_params["y"]]
+                self._run_replay_tap(ratio, step.timeout, step.action, getattr(step, "replay_anchor", None))
                 used_replay_tap = True
                 agent_steps = 0
-            elif replay_swipe:
-                # 滑动坐标优先：把归一化比例坐标还原为像素直接 adb swipe
-                # （专治从屏幕边缘触发侧边栏/手势导航等 swipe 操作）。断言未过再视觉兜底。
-                self._run_replay_swipe(
-                    replay_swipe, step.timeout, step.action,
-                    getattr(step, "replay_anchor", None),
-                )
-                used_replay_tap = True  # 复用同一「坐标优先+视觉兜底」逻辑
+            elif contract.action_type == "swipe":
+                params = contract.action_params
+                replay = [params["x1"], params["y1"], params["x2"], params["y2"]]
+                if "duration_ms" in params:
+                    replay.append(params["duration_ms"])
+                self._run_replay_swipe(replay, step.timeout, step.action, getattr(step, "replay_anchor", None))
+                used_replay_tap = True
                 agent_steps = 0
-            elif exec_mode == "replay":
-                # 逐步回放：只让 agent 看当前屏执行一个原子动作就返回，不自治多步、
-                # 不提前 finish（录制反推用例专用，避免越权破坏录制步骤序列）。
-                agent_result = self._retry_on_timeout(
-                    self._run_agent_single_step, step.action, step.timeout
-                )
+            elif contract.action_type == "text":
+                self._input_text(contract.action_params["text"], max(5, step.timeout), step.action)
+                agent_steps = 0
+            elif contract.action_type == "observe":
+                agent_steps = 0
+            elif contract.action_type == "agent" and exec_mode == "replay":
+                agent_result = self._retry_on_timeout(self._run_agent_single_step, prompt_action, step.timeout)
+                agent_steps = agent_result.steps
+            elif contract.action_type == "agent":
+                agent_result = self._retry_on_timeout(self._run_agent_with_timeout, prompt_action, step.timeout)
                 agent_steps = agent_result.steps
             else:
-                agent_result = self._retry_on_timeout(
-                    self._run_agent_with_timeout, step.action, step.timeout
-                )
-                agent_steps = agent_result.steps
+                raise ValueError(f"不支持的 canonical action_type: {contract.action_type}")
 
             # 3. 检查步数超限
             max_steps = self._get_max_steps()
@@ -839,7 +867,7 @@ class TestRunner:
             if (
                 step.assertion
                 and status == StepStatus.PASSED
-                and cmd_assertion.is_cmd_assertion(step.assertion)
+                and contract.assertion_type == "cmd"
             ):
                 assert_result = self._run_cmd_assertion(step)
                 if not assert_result.passed:
@@ -851,7 +879,7 @@ class TestRunner:
             elif (
                 step.assertion
                 and status == StepStatus.PASSED
-                and luma_assertion.is_luma_assertion(step.assertion)
+                and contract.assertion_type == "luma"
             ):
                 assert_result = self._run_luma_assertion(step)
                 if not assert_result.passed:
@@ -861,6 +889,7 @@ class TestRunner:
             elif (
                 step.assertion
                 and status == StepStatus.PASSED
+                and contract.assertion_type == "visual"
                 and self.assertion_checker
             ):
                 latest = (
@@ -916,6 +945,7 @@ class TestRunner:
                             if fb_result.passed
                             else StepStatus.FAILED
                         )
+                        fallback_used = True
                 except StepTimeoutError:
                     logger.warning("视觉兜底执行超时，保持坐标点击的失败结论: %s", step.action[:40])
 
@@ -946,6 +976,11 @@ class TestRunner:
             screenshots=screenshots,
             screenshot_diagnosis=screenshot_diagnosis,
             diagnostic=step_diagnostic,
+            action_kind=contract.action_type,
+            assertion_kind=contract.assertion_type,
+            executor=executor,
+            judge=judge,
+            fallback_used=fallback_used,
         )
 
     def _retry_on_timeout(self, runner_fn, action: str, timeout: int) -> AgentResult:
@@ -1423,10 +1458,12 @@ class TestRunner:
         logger.info("replay 坐标断言未过，退回视觉兜底补点一次: %s", step.action[:40])
 
         # 1) 重新执行 action（与该用例 exec_mode 一致）
+        from autoglm_test.step_contract import StepContract, contract_prompt
+        prompt = step.action + contract_prompt(StepContract("agent", {}, "none", {}))
         if exec_mode == "replay":
-            self._run_agent_single_step(step.action, step.timeout)
+            self._run_agent_single_step(prompt, step.timeout)
         else:
-            self._run_agent_with_timeout(step.action, step.timeout)
+            self._run_agent_with_timeout(prompt, step.timeout)
 
         # 2) 兜底后截图
         if step.screenshot_after and self.screenshot_manager:
@@ -2645,12 +2682,23 @@ class TestRunner:
             skip_reason=branch.skip_reason.strip() or "当前设备不支持此平台分支",
         )
 
+    def _annotate_case_instance(self, result: CaseResult, case: TestCase) -> CaseResult:
+        """Attach occurrence metadata to every result, including precomputed skips."""
+        index = next((i for i, c in self._case_registry_by_index.items() if c is case), None)
+        original_id, occurrence = self._case_instance_meta.get(index, (case.id, None))
+        result.duplicate_case_id = occurrence is not None
+        result.duplicate_occurrence = occurrence
+        return result
+
     def run_case(self, case: TestCase) -> CaseResult:
         """执行单个测试用例。
 
         流程:
             0. 按 required_spd_features 执行 SPD 门控；不支持跳过，查询异常报错
             1. 执行用例级 setup，失败则标记 ERROR 并跳过所有步骤
+            2. 按顺序执行步骤，某步骤失败则终止后续步骤
+            3. 如果失败且 max_retries > 0，重置 agent 并重试
+            4. 无论成功失败，始终执行 teardown
             2. 按顺序执行步骤，某步骤失败则终止后续步骤
             3. 如果失败且 max_retries > 0，重置 agent 并重试
             4. 无论成功失败，始终执行 teardown
@@ -2661,6 +2709,16 @@ class TestRunner:
         Returns:
             CaseResult 包含用例状态、步骤结果和耗时。
         """
+        # Resolve a stable output identity without changing the source case ID.
+        instance_index = next((i for i, c in self._case_registry_by_index.items() if c is case), None)
+        _original_id, _occurrence = self._case_instance_meta.get(instance_index, (case.id, None))
+        output_case_id = (
+            f"{case.id}__occurrence-{_occurrence}" if _occurrence is not None else case.id
+        )
+        if self.screenshot_manager:
+            self.screenshot_manager.set_context(
+                output_case_id, "execution", getattr(case, "module", "") or ""
+            )
         platform_result = self._evaluate_platform_gate(case)
         if platform_result is not None:
             return platform_result
@@ -2691,7 +2749,7 @@ class TestRunner:
         # 开始录屏（每个用例一段录屏）
         if self.screen_record_manager:
             module = getattr(case, "module", "") or ""
-            self.screen_record_manager.start(case.id, module=module)
+            self.screen_record_manager.start(output_case_id, module=module)
 
         try:
             # 0. 用例前归位：回桌面 + 清引导弹窗（刷机开机后的教程弹窗会挡住一切操作）。
@@ -2878,6 +2936,9 @@ class TestRunner:
                     logger.info("录屏已保存: %s", record_info.path)
 
         finished_at = datetime.now()
+        # Attach occurrence metadata without changing the source case ID/YAML.
+        instance_index = next((i for i, c in self._case_registry_by_index.items() if c is case), None)
+        original_id, occurrence = self._case_instance_meta.get(instance_index, (case.id, None))
         return CaseResult(
             case=case,
             status=case_status,
@@ -2885,6 +2946,8 @@ class TestRunner:
             duration=(finished_at - started_at).total_seconds(),
             started_at=started_at,
             finished_at=finished_at,
+            duplicate_case_id=occurrence is not None,
+            duplicate_occurrence=occurrence,
         )
 
     def run_suite(self, suite_path: str) -> SuiteResult:
@@ -2909,10 +2972,27 @@ class TestRunner:
         # 1. 加载套件
         loader = TestCaseLoader()
         suite = loader.load_suite(suite_path)
+        validation_errors = loader.validate_suite(suite)
+        non_duplicate_errors = [e for e in validation_errors if "用例 ID 重复:" not in e]
+        if non_duplicate_errors:
+            from autoglm_test.exceptions import SuiteLoadError
+            raise SuiteLoadError("套件校验失败: " + "; ".join(non_duplicate_errors))
 
         # 填充 @case: 注册表 & 记录套件目录（供变量替换查找凭证文件）
         self._suite_dir = os.path.dirname(os.path.abspath(suite_path))
         self._case_registry = {c.id: c for c in suite.cases}
+        self._case_registry_ambiguous = {
+            case_id for case_id, positions in TestCaseLoader().duplicate_ids(suite).items()
+            if len(positions) > 1
+        }
+        self._case_registry_by_index = {i: c for i, c in enumerate(suite.cases)}
+        positions: dict[str, list[int]] = {}
+        for i, c in enumerate(suite.cases):
+            positions.setdefault(c.id, []).append(i + 1)
+        self._case_instance_meta = {
+            i: (c.id, positions[c.id].index(i + 1) + 1 if len(positions[c.id]) > 1 else None)
+            for i, c in enumerate(suite.cases)
+        }
         self._secrets = None  # 重置，下次用时重新从当前套件目录查找
 
         # 2. 过滤用例
@@ -2955,12 +3035,12 @@ class TestRunner:
 
         if device_not_ready:
             for case in cases:
-                case_results.append(CaseResult(
+                case_results.append(self._annotate_case_instance(CaseResult(
                     case=case,
                     status=CaseStatus.SKIPPED,
                     step_results=[],
                     duration=0.0,
-                ))
+                ), case))
             finished_at = datetime.now()
             skipped_result = SuiteResult(
                 suite=suite,
@@ -2981,8 +3061,9 @@ class TestRunner:
         # 3. 预先评估所有用例的 SPD 门控。必须在套件 setup 之前完成，避免当前机型
         #    不支持的用例触发无意义的 UI/ADB 准备动作。门控结果在此暂存，后续循环
         #    直接复用；支持的用例仍由 run_case 在执行前再次走实例内缓存的门控路径。
-        spd_gate_results: dict[str, CaseResult] = {}
+        spd_gate_results: dict[int, CaseResult] = {}
         executable_cases: list[TestCase] = []
+        case_indices = {id(case): i for i, case in enumerate(cases)}
         platform_skip_count = 0
         for case in cases:
             spd_result = self._evaluate_platform_gate(case)
@@ -2993,7 +3074,7 @@ class TestRunner:
             if spd_result is None:
                 executable_cases.append(case)
             else:
-                spd_gate_results[case.id] = spd_result
+                spd_gate_results[case_indices[id(case)]] = spd_result
 
         try:
             # 4. 执行套件级 setup。没有任何可执行用例时不执行 setup，避免 SPD 全量
@@ -3009,7 +3090,7 @@ class TestRunner:
                 # setup 失败 → 未预先判定的用例标记为 SKIPPED；SPD 门控已有明确结果的
                 # 用例保留其原始 SKIPPED/ERROR，不被套件 setup 结果覆盖。
                 for case in cases:
-                    precomputed = spd_gate_results.get(case.id)
+                    precomputed = spd_gate_results.get(case_indices[id(case)])
                     case_results.append(precomputed or CaseResult(
                         case=case,
                         status=CaseStatus.SKIPPED,
@@ -3030,7 +3111,7 @@ class TestRunner:
                         ))
                         continue
 
-                    precomputed = spd_gate_results.get(case.id)
+                    precomputed = spd_gate_results.get(case_indices[id(case)])
                     if precomputed is not None:
                         case_result = precomputed
                     else:
@@ -3074,9 +3155,17 @@ class TestRunner:
                 except Exception as exc:
                     logger.warning("套件 teardown 步骤执行失败: %s", exc)
 
-        finished_at = datetime.now()
+        # Attach occurrence metadata in source execution order, including skipped/precomputed results.
+        occurrence_counts: dict[str, int] = {}
+        duplicate_ids = {case_id for case_id, positions in TestCaseLoader().duplicate_ids(suite).items()}
+        for cr in case_results:
+            case_id = str(cr.case.id)
+            occurrence_counts[case_id] = occurrence_counts.get(case_id, 0) + 1
+            if case_id in duplicate_ids:
+                cr.duplicate_case_id = True
+                cr.duplicate_occurrence = occurrence_counts[case_id]
 
-        # 6. 构建统计
+        finished_at = datetime.now()
         passed = sum(1 for r in case_results if r.status == CaseStatus.PASSED)
         failed = sum(1 for r in case_results if r.status == CaseStatus.FAILED)
         error = sum(1 for r in case_results if r.status == CaseStatus.ERROR)

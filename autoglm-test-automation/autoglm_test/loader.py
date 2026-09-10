@@ -147,36 +147,43 @@ class TestCaseLoader:
 
         return errors
 
+    def duplicate_ids(self, suite: TestSuite) -> dict[str, list[int]]:
+        """返回重复用例 ID 及其在套件中的 1-based 出现位置，不修改用例顺序。"""
+        positions: dict[str, list[int]] = {}
+        for index, case in enumerate(suite.cases, 1):
+            positions.setdefault(case.id, []).append(index)
+        return {case_id: indexes for case_id, indexes in positions.items() if len(indexes) > 1}
+
     def validate_suite(self, suite: TestSuite) -> list[str]:
-        """校验整个测试套件。
-
-        检查重复 ID、空套件，并逐个校验每个用例。
-
-        Args:
-            suite: 待校验的 TestSuite
-
-        Returns:
-            错误信息列表，空列表表示校验通过
-        """
-        errors: list[str] = []
-
-        # 校验套件不能为空
+        """Validate a suite while preserving the historical list[str] contract."""
         if not suite.cases:
-            errors.append("测试套件必须包含至少一个用例")
-            return errors
-
-        # 校验重复 ID
-        seen_ids: set[str] = set()
+            return ["测试套件必须包含至少一个用例"]
+        errors: list[str] = []
+        seen: set[str] = set()
         for case in suite.cases:
-            if case.id in seen_ids:
+            if case.id in seen:
                 errors.append(f"用例 ID 重复: '{case.id}'")
-            seen_ids.add(case.id)
-
-        # 逐个校验用例
-        for case in suite.cases:
+            seen.add(case.id)
             errors.extend(self.validate(case))
-
         return errors
+
+    def warnings(self, case: TestCase) -> list[str]:
+        """Compatibility projection of non-blocking structured diagnostics."""
+        return [issue.describe() for issue in self.warning_issues(case)]
+
+    def warning_issues(self, case: TestCase):
+        from dataclasses import asdict
+        from autoglm_test.assertion_lint import lint_case, lint_step_action, iter_case_steps
+
+        raw = asdict(case)
+        issues = lint_case(raw)
+        for phase, branch, label, index, step in iter_case_steps(raw):
+            for issue in lint_step_action(step, case_id=case.id, step_index=index):
+                issue.phase = phase
+                issue.branch_index = branch
+                issue.branch_label = label
+                issues.append(issue)
+        return issues
 
     # ---- 内部解析方法 ----
 
@@ -362,6 +369,18 @@ class TestCaseLoader:
             replay_anchor = self._parse_replay_anchor(
                 raw_step.get("replay_anchor"), replay_ratio, replay_swipe
             )
+            try:
+                from autoglm_test.step_contract import validate_contract
+                contract = validate_contract(
+                    str(action), str(assertion) if assertion is not None else None,
+                    action_type=raw_step.get("action_type"),
+                    action_params=raw_step.get("action_params"),
+                    assertion_type=raw_step.get("assertion_type"),
+                    assertion_params=raw_step.get("assertion_params"),
+                    replay_ratio=replay_ratio, replay_swipe=replay_swipe,
+                )
+            except ValueError as exc:
+                raise SuiteLoadError(f"步骤契约非法: {exc}") from exc
 
             steps.append(
                 TestStep(
@@ -374,6 +393,10 @@ class TestCaseLoader:
                     replay_ratio=replay_ratio,
                     replay_swipe=replay_swipe,
                     replay_anchor=replay_anchor,
+                    action_type=contract.action_type,
+                    action_params=contract.action_params,
+                    assertion_type=contract.assertion_type,
+                    assertion_params=contract.assertion_params,
                 )
             )
         return steps

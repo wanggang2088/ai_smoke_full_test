@@ -76,5 +76,9 @@ _health_check_tmp.py
 **/_health_check_tmp.py
 
 # ===== 本地准备的二进制（各人自备，不随仓库分发）=====
-ADBKeyboard.apk
-**/ADBKeyboard.apk
+# 注意：ADBKeyboard.apk **刻意不在此列** —— 它必须随仓库分发。
+# 原因：Agent 主机是 git clone 本仓库拿到框架的，被 ignore 掉就等于 Agent 上永远没有
+# 这个文件；而 `@adb:text` 与用例里的 `ime set com.android.adbkeyboard/.AdbIME` 都依赖它，
+# 缺失时 `ime enable` 返回 255 → setup 失败 → 整条用例记 ERROR 并被归成 platform_failure。
+# 实测踩过：插件在平台上跑 SF-202608-310477-01（a-z 抽屉搜索）必然 ERROR。
+# 该 APK 为第三方开源件（senzhk/ADBKeyBoard，约 17KB），已确认允许入库。

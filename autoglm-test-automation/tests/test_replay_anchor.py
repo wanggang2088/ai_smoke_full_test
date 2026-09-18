@@ -173,6 +173,67 @@ class TestFindAnchorCandidates:
 
 
 # --------------------------------------------------------------------------
+# 跨 OS 文案差异：`|` 多候选锚点
+#
+# 实测背景：Icon Style 的深色风格在 xos 上写作 "Drak"（厂商笔误），
+# 在 hios(LK7k) 上是 "Dark"。单值锚点在另一机型必然落空 → 退回 replay_ratio,
+# 而两机该行 yr 差 80px，恰好点到下方分隔线上（settings 键值不变、断言判否）。
+# --------------------------------------------------------------------------
+class TestMultiValueAnchor:
+    def test_matches_either_spelling(self):
+        for spelling in ("Drak", "Dark"):
+            xml = '<hierarchy>' + _node(spelling, 10, 20, 30, 40) + '</hierarchy>'
+            assert TestRunner._find_anchor_candidates(
+                xml, "text", "Drak|Dark"
+            ) == [(10, 20, 30, 40)], f"{spelling} 应被 Drak|Dark 命中"
+
+    def test_still_exact_not_substring(self):
+        """多候选不放宽成包含匹配，否则 'Dark Theme Settings' 会被误命中。"""
+        xml = '<hierarchy>' + _node("Dark Theme Settings", 0, 0, 10, 10) + '</hierarchy>'
+        assert TestRunner._find_anchor_candidates(xml, "text", "Drak|Dark") == []
+
+    def test_collects_all_matching_candidates(self):
+        xml = (
+            '<hierarchy>'
+            + _node("Drak", 0, 0, 10, 10)
+            + _node("Dark", 20, 20, 30, 30)
+            + '</hierarchy>'
+        )
+        assert TestRunner._find_anchor_candidates(xml, "text", "Drak|Dark") == [
+            (0, 0, 10, 10), (20, 20, 30, 30)
+        ]
+
+    def test_single_value_behaviour_unchanged(self):
+        """不含 `|` 时行为与改动前一致（向后兼容）。"""
+        got = TestRunner._find_anchor_candidates(XML_UNSHIFTED, "text", "Classic")
+        assert got == [(81, 1429, 323, 1476)]
+
+    def test_whitespace_around_separator_tolerated(self):
+        xml = '<hierarchy>' + _node("Dark", 1, 2, 3, 4) + '</hierarchy>'
+        assert TestRunner._find_anchor_candidates(
+            xml, "text", "Drak | Dark"
+        ) == [(1, 2, 3, 4)]
+
+    def test_id_multi_value(self):
+        xml = (
+            '<hierarchy><node resource-id="com.x/shape_list_item_view" '
+            'bounds="[1,2][3,4]" /></hierarchy>'
+        )
+        assert TestRunner._find_anchor_candidates(
+            xml, "id", "icon_shape_item|shape_list_item_view"
+        ) == [(1, 2, 3, 4)]
+
+    def test_content_desc_multi_value(self):
+        xml = (
+            '<hierarchy><node text="" content-desc="Customize" '
+            'bounds="[7,8][9,10]" /></hierarchy>'
+        )
+        assert TestRunner._find_anchor_candidates(
+            xml, "text", "Customise|Customize"
+        ) == [(7, 8, 9, 10)]
+
+
+# --------------------------------------------------------------------------
 # tap：校验通过 / 自愈 / 抛错
 # --------------------------------------------------------------------------
 class TestReplayTapWithAnchor:

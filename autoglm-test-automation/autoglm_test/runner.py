@@ -1242,6 +1242,12 @@ class TestRunner:
             选错控件比找不到更难查。
           · ``id=`` 匹配 resource-id 的 ``/`` 后缀，用例不必写全包名前缀
             （前缀随 applicationId 变，写全会在换品牌包名时失效）。
+          · **``|`` 分隔多个候选文案**（如 ``text=Drak|Dark``）：任一精确命中即可。
+            用于同一控件在不同 OS 上文案不同的情形 —— 实测 Icon Style 的深色风格
+            在 xos 上写作 ``Drak``（厂商笔误）、hios(LK7k) 上是 ``Dark``；
+            单值锚点在另一机型必然落空、退回 ratio 后点空（该行 yr 相差 80px，
+            正好落到下方分隔线上）。同类还有 Customise / Customize 的本地化差异。
+            仍是**精确**匹配，不放宽成包含匹配。
 
         **找不到（或 dump 失败）一律返回 None，不抛错**：锚点的定位是「坐标优先 +
         视觉兜底」链路上的一次**改进尝试**，不该成为新的失败来源。抛错会让该步直接
@@ -1292,7 +1298,11 @@ class TestRunner:
 
         ``text`` 类：text 精确命中优先，一个都没有才退回 content-desc（图标按钮常只有
         后者）。两类不混在一起排序，避免 content-desc 的巧合命中挤掉真正的文本控件。
+
+        ``value`` 支持 ``|`` 分隔的多个候选（``Drak|Dark``），任一精确命中即算；
+        用于跨 OS 文案差异。仍是精确匹配，不退化成包含匹配。
         """
+        values = {v.strip() for v in value.split("|") if v.strip()} or {value}
         text_hits: list[tuple[int, int, int, int]] = []
         desc_hits: list[tuple[int, int, int, int]] = []
         id_hits: list[tuple[int, int, int, int]] = []
@@ -1308,15 +1318,15 @@ class TestRunner:
             if kind == "id":
                 rid_m = re.search(r'\bresource-id="([^"]*)"', tag)
                 rid = rid_m.group(1) if rid_m else ""
-                if rid and rid.rsplit("/", 1)[-1] == value:
+                if rid and rid.rsplit("/", 1)[-1] in values:
                     id_hits.append(bounds)
                 continue
             t_m = re.search(r'\btext="([^"]*)"', tag)
-            if t_m and t_m.group(1) == value:
+            if t_m and t_m.group(1) in values:
                 text_hits.append(bounds)
                 continue
             d_m = re.search(r'\bcontent-desc="([^"]*)"', tag)
-            if d_m and d_m.group(1) == value:
+            if d_m and d_m.group(1) in values:
                 desc_hits.append(bounds)
         if kind == "id":
             return id_hits

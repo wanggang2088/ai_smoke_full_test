@@ -1929,9 +1929,42 @@ class TestRunner:
         # 按关闭词优先级找：外层循环走关键词，保证 Skip 比 OK 先被选中
         for keyword in _POPUP_DISMISS_TEXTS:
             for label, (x1, y1, x2, y2) in nodes:
-                if keyword in label.strip().lower():
+                if self._label_matches_dismiss_keyword(label, keyword):
                     return (x1 + x2) // 2, (y1 + y2) // 2, label
         return None
+
+    @staticmethod
+    def _label_matches_dismiss_keyword(label: str, keyword: str) -> bool:
+        """判断控件文案是否命中某个"关闭弹窗"关键词。
+
+        **ASCII 关键词必须按词边界匹配，不能用子串**（实测的误触）：
+        `_POPUP_DISMISS_TEXTS` 里有 `ok` / `start` / `done` 这种极短的词，
+        而用例前归位（`_reset_to_home`）会拿这张表扫**全屏所有可点击控件**。
+        应用抽屉里有 57 个带文字的可点击控件，`"ok" in "facebook"` 成立 →
+        框架把 `Facebook` 当成弹窗按钮点掉，设备从桌面被点进 Facebook
+        （实测日志：`[1/3] ... 'Facebook' @(738,1815)`，焦点由 QuickstepLauncher
+        变成 com.facebook.appmanager/...StubInstallActivity）。
+        下一条用例的起点就此被破坏 —— 归位机制反而制造了它要解决的问题。
+        误触是偶发的（取决于归位那一刻屏幕上有没有含 ok 的应用名），
+        复跑常常又是好的，因此极难定位。
+
+        用 `\b` 词边界而不是全等：真实弹窗按钮文案常带标点或修饰词
+        （`OK, got it`、`Skip >`），全等会把它们漏掉。
+        `\bok\b` 能命中 `OK, got it`，不会命中 `Facebook`。
+
+        中文关键词保留子串匹配：中文没有空格分词，`\b` 对 CJK 不成立；
+        且中文词较长（`知道了` / `以后再说`），误命中风险远低于两字母英文词。
+        """
+        text = label.strip().lower()
+        if not text or not keyword:
+            return False
+        # 关键词含非 ASCII（中文/全角符号如 ×）→ 子串匹配
+        if not keyword.isascii():
+            return keyword in text
+        # 纯符号类 ASCII 关键词（如 ×）没有词边界语义，退回子串
+        if not any(ch.isalnum() for ch in keyword):
+            return keyword in text
+        return re.search(rf"\b{re.escape(keyword)}\b", text) is not None
 
     @staticmethod
     def _parse_clickable_texts(xml: str) -> list[tuple[str, tuple[int, int, int, int]]]:

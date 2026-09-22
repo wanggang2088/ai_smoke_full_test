@@ -3666,6 +3666,66 @@ class TestDismissPopups:
         assert runner._dismiss_popups(15, "a") == 0
         assert calls["taps"] == []
 
+    def test_app_name_containing_keyword_is_not_tapped(self, monkeypatch):
+        """回归：应用抽屉里的 `Facebook` 不能被 `ok` 当成弹窗按钮点掉。
+
+        实测事故：用例前归位会拿 _POPUP_DISMISS_TEXTS 扫全屏可点击控件，
+        抽屉里 57 个带文字控件中 `"ok" in "facebook"` 成立 → 框架点掉 Facebook，
+        焦点从 QuickstepLauncher 变成 com.facebook.appmanager/...StubInstallActivity，
+        下一条用例的起点被破坏（表现为"上一条用例没归位"，极难定位）。
+        """
+        import autoglm_test.runner as runner_module
+        monkeypatch.setattr(runner_module.time, "sleep", lambda s: None)
+        xml = _node_xml(
+            _clickable("Facebook", "[600,1700][900,1900]"),
+            _clickable("Outlook", "[100,1700][400,1900]"),
+            _clickable("Play Store", "[100,1200][400,1400]"),
+        )
+        runner, calls = self._runner([xml])
+        assert runner._dismiss_popups(15, "a") == 0
+        assert calls["taps"] == []
+
+    def test_real_ok_button_still_tapped(self, monkeypatch):
+        """另一侧：真正的 OK 按钮必须照旧被点掉（别修出漏清弹窗）。"""
+        import autoglm_test.runner as runner_module
+        monkeypatch.setattr(runner_module.time, "sleep", lambda s: None)
+        xml = _node_xml(_clickable("OK", "[400,900][600,1000]"))
+        runner, calls = self._runner([xml, _node_xml()])
+        assert runner._dismiss_popups(15, "a") == 1
+        assert calls["taps"] == ["shell input tap 500 950"]
+
+    @pytest.mark.parametrize(
+        "label, should_tap",
+        [
+            ("OK, got it", True),      # 带标点的复合文案：词边界仍要命中
+            ("Skip for now", True),    # 带修饰词
+            ("知道了", True),           # 中文走子串匹配
+            ("Facebook", False),        # ok 子串
+            ("Bookmark", False),        # ok 子串
+            ("Restart", False),         # start 子串
+            ("Closet", False),          # close 子串
+            ("Donetsk", False),         # done 子串
+        ],
+    )
+    def test_keyword_boundary_matrix(self, label, should_tap, monkeypatch):
+        """词边界匹配矩阵：ASCII 按词边界、中文按子串。"""
+        import autoglm_test.runner as runner_module
+        monkeypatch.setattr(runner_module.time, "sleep", lambda s: None)
+        xml = _node_xml(_clickable(label, "[400,900][600,1000]"))
+        runner, calls = self._runner([xml, _node_xml()])
+        n = runner._dismiss_popups(15, "a")
+        assert (n == 1) is should_tap, f"{label!r} 命中判定与预期不符"
+        assert (calls["taps"] != []) is should_tap
+
+    def test_symbol_keyword_still_substring(self, monkeypatch):
+        """纯符号关键词（×）没有词边界语义，必须仍按子串命中。"""
+        import autoglm_test.runner as runner_module
+        monkeypatch.setattr(runner_module.time, "sleep", lambda s: None)
+        xml = _node_xml(_clickable("×", "[900,100][1000,200]"))
+        runner, calls = self._runner([xml, _node_xml()])
+        assert runner._dismiss_popups(15, "a") == 1
+        assert calls["taps"] == ["shell input tap 950 150"]
+
     def test_dump_failure_is_swallowed(self, monkeypatch):
         """dump 失败视为无弹窗，不抛异常（清理是尽力而为）。"""
         import autoglm_test.runner as runner_module

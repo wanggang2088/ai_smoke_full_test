@@ -50,6 +50,7 @@ from autoglm_test.device_readiness import (
     DEVICE_BLACK_SCREEN,
     DEVICE_LOCKED,
     DEVICE_NOT_HOME,
+    DEVICE_OOBE,
     DeviceReadinessChecker,
 )
 from autoglm_test.diagnostic_artifact import DiagnosticArtifact, write_artifact
@@ -341,11 +342,75 @@ _ADB_EDIT_MODE_KEYS = {"edit_mode"}
 # 就绪预检未通过时**可自动恢复**的分类（见 TestRunner._recover_device_readiness）。
 # 这三类都是"设备健康、只是状态不对"，`_reset_to_home()`（唤醒解锁 + 回桌面 +
 # 清弹窗）即可救回。
-# 刻意不含 DEVICE_OOBE：用户初始化未完成得靠刷机/跳 OOBE 流程，adb 层恢复不了，
-# 硬跑只会把"设备没准备好"变成一堆看不懂的用例失败。
+#
+# DEVICE_OOBE 不在这里，但**有条件地**单独处理，见
+# `_RECOVERABLE_READINESS_CLASSIFICATIONS` 下方的 `_is_stale_oobe_state`：
+# 真·未走完 OOBE 的新机确实得靠刷机/跳 OOBE 流程，adb 层恢复不了；
+# 但"已激活的设备被用例把 flag 改回 0"是另一回事，那种能且必须救。
 _RECOVERABLE_READINESS_CLASSIFICATIONS = frozenset(
     {DEVICE_LOCKED, DEVICE_BLACK_SCREEN, DEVICE_NOT_HOME}
 )
+
+# DEVICE_OOBE 的**回写恢复**命令：把用户初始化标记复位成"已完成"。
+#
+# **为什么需要**（实测，2026-09-21 整机 daily 冒烟 CO9MDAYA17000004）：
+# `app-oobe` 的用例为了测开机向导，setup 里显式把设备推回 OOBE：
+#     settings put global device_provisioned 0
+#     settings put secure user_setup_complete 0
+#     settings put global setup_wizard_has_run 0
+#     setprop persist.sys.oobe 1
+# 而它的 teardown 只有 @adb:back / @adb:home，**从不回写这些 flag**
+# （用例失败/超时时 teardown 更是压根执行不到）。后果：该套件跑完后，
+# 同一轮里**剩余 34 个套件的预检全判 DEVICE_OOBE → 整套 SKIPPED**，
+# 319 条用例只跑了 33 条、286 条被连带跳过，而平台侧还显示 PASS。
+# 一个模块的未清理副作用不该有让整轮冒烟归零的能力。
+#
+# 命令与上面那几条一一对应（逆操作）。`persist.sys.oobe` 用 setprop 复位，
+# 它是 persist 属性、不复位会跨重启一直生效。
+_ADB_OOBE_RESTORE_COMMANDS = (
+    ["shell", "settings", "put", "global", "device_provisioned", "1"],
+    ["shell", "settings", "put", "secure", "user_setup_complete", "1"],
+    ["shell", "settings", "put", "global", "setup_wizard_has_run", "1"],
+    ["shell", "setprop", "persist.sys.oobe", "0"],
+)
+
+
+# 整套跳过时写进 CaseResult.skip_reason 的原因前缀/文案。
+#
+# **为什么必须写**：这三条路径原先构造 CaseResult 时都不带 skip_reason，报告里只剩
+# "跳过"两个字，上层插件的 failure_classifier 也只能给出 "用例被跳过"。
+# 实测 2026-09-21 整机冒烟 286 条被连带跳过时，靠报告查不出任何原因，
+# 只能去翻 diagnostic_artifact.json 里的 device_readiness 字段才定位到。
+#
+# 前缀 `DEVICE_NOT_READY:` 供上层做归因判定（环境问题 → 未有效验证），
+# 不要改动前缀字符串本身 —— 插件侧按它前缀匹配。
+_SKIP_REASON_DEVICE_NOT_READY_PREFIX = "DEVICE_NOT_READY:"
+_SKIP_REASON_DEVICE_LOST = "DEVICE_NOT_READY: 设备执行中掉线且重连失败，剩余用例未执行"
+_SKIP_REASON_SUITE_SETUP_FAILED = "DEVICE_NOT_READY: 套件 setup 失败，本套件用例未执行"
+_SKIP_REASON_RUN_STOPPED = "执行被主动停止，剩余用例未执行"
+
+
+def _is_stale_oobe_state(result: Any) -> bool:
+    """判断 DEVICE_OOBE 是否属于"已激活设备被改坏 flag"（可回写恢复）。
+
+    两种 DEVICE_OOBE 必须分开，否则要么救不了、要么把真新机搞得更糟：
+
+    | 场景 | 现象 | 该怎么办 |
+    |------|------|---------|
+    | **真·未走完 OOBE**（刚刷机） | 前台是 SetupWizard 等向导页 | **不碰**，交刷机/跳 OOBE 流程 |
+    | **flag 被用例改坏** | 已开机完成、前台停在**桌面**，flag 却是 0 | 回写 flag 即可救回 |
+
+    判据取"已 boot_completed **且**前台是桌面"：设备都已经跑到桌面了，
+    `device_provisioned=0` 只可能是被人为写回去的（正常 OOBE 态根本到不了桌面）。
+    用已采集的只读字段判断，不额外发 adb 命令。
+
+    `is_home_foreground` 为 None（前台解析失败）时保守返回 False —— 拿不到证据就不动手。
+    """
+    if getattr(result, "classification", "") != DEVICE_OOBE:
+        return False
+    if str(getattr(result, "boot_completed", "") or "").strip() != "1":
+        return False
+    return getattr(result, "is_home_foreground", None) is True
 
 # 手势导航「底部上滑回桌面」：@adb:swipe_up_home
 # 为什么必须 adb 直通：手势导航的上滑必须从屏幕**最下沿**起手(实测起点须落在屏高
@@ -2027,17 +2092,29 @@ class TestRunner:
             SKIPPED，反而更难排查。
         """
         classification = getattr(result, "classification", "")
-        if classification not in _RECOVERABLE_READINESS_CLASSIFICATIONS:
+        # DEVICE_OOBE 只在"已激活设备被用例改坏 flag"时恢复（见 _is_stale_oobe_state）；
+        # 真·未走完 OOBE 的新机仍照旧不碰。
+        stale_oobe = _is_stale_oobe_state(result)
+        if classification not in _RECOVERABLE_READINESS_CLASSIFICATIONS and not stale_oobe:
             logger.warning(
                 "设备就绪预检未通过（%s），该分类不做自动恢复（需刷机/跳 OOBE）",
                 classification or "?",
             )
             return result
 
-        logger.warning(
-            "设备就绪预检未通过（%s），尝试恢复：唤醒解锁 + 回桌面 + 清引导弹窗",
-            classification,
-        )
+        if stale_oobe:
+            logger.warning(
+                "设备就绪预检未通过（%s），但已 boot_completed 且前台是桌面 —— "
+                "判定为用户初始化标记被用例改坏（而非真·未走完 OOBE），"
+                "尝试恢复：回写 device_provisioned / user_setup_complete + 唤醒解锁回桌面",
+                classification,
+            )
+            self._restore_oobe_flags()
+        else:
+            logger.warning(
+                "设备就绪预检未通过（%s），尝试恢复：唤醒解锁 + 回桌面 + 清引导弹窗",
+                classification,
+            )
         try:
             self._reset_to_home()
         except Exception as exc:  # noqa: BLE001 - 恢复失败仍走复检，由复检定结论
@@ -2057,7 +2134,14 @@ class TestRunner:
                 "classification_before": classification,
                 "classification_after": getattr(recovered, "classification", "?"),
                 "recovered": bool(getattr(recovered, "ready", False)),
-                "action": "wake_and_unlock + home + dismiss_popups",
+                # 明确区分两种恢复动作：排查时要能一眼看出这次是"只归位"还是
+                # "回写了 OOBE 标记"（后者说明有用例把设备状态改坏了没清理）
+                "action": (
+                    "restore_oobe_flags + wake_and_unlock + home + dismiss_popups"
+                    if stale_oobe
+                    else "wake_and_unlock + home + dismiss_popups"
+                ),
+                "stale_oobe_restore": stale_oobe,
             }
         except Exception:  # noqa: BLE001 - 留档失败不影响结论
             pass
@@ -2073,6 +2157,43 @@ class TestRunner:
                 classification, getattr(recovered, "classification", "?"),
             )
         return recovered
+
+    def _describe_readiness_skip(self) -> str:
+        """整套因设备未就绪跳过时的 skip_reason 文案（带分类与关键采集值）。
+
+        把判定依据一并写进去：光有分类名（DEVICE_OOBE）看不出是"真新机"还是
+        "flag 被改坏"，而这两者的处理方式完全不同。
+        """
+        result = getattr(self, "_device_readiness_result", None)
+        classification = str(getattr(result, "classification", "") or "UNKNOWN")
+        if result is None:
+            return f"{_SKIP_REASON_DEVICE_NOT_READY_PREFIX} 设备就绪预检未通过，本套件用例未执行"
+        return (
+            f"{_SKIP_REASON_DEVICE_NOT_READY_PREFIX} 设备就绪预检未通过（{classification}；"
+            f"provisioned={getattr(result, 'device_provisioned', None)} "
+            f"setup={getattr(result, 'user_setup_complete', None)} "
+            f"keyguard={getattr(result, 'keyguard_locked', None)} "
+            f"home={getattr(result, 'is_home_foreground', None)}），"
+            "恢复后仍未就绪，本套件用例未执行"
+        )
+
+    def _restore_oobe_flags(self, timeout: int = 15) -> None:
+        """把用户初始化标记回写成"已完成"（见 _ADB_OOBE_RESTORE_COMMANDS）。
+
+        只在 `_is_stale_oobe_state` 判定为"已激活设备被改坏 flag"时调用 ——
+        对真·未走完 OOBE 的新机写这些标记会跳过真实初始化流程，那是刷机插件的活。
+
+        **逐条独立吞异常**：部分机型/权限下某条 settings 可能失败（如 secure 需
+        WRITE_SECURE_SETTINGS），但只要 device_provisioned 写成功就足以让预检过关。
+        整体抛出会让"尽力恢复"变成"整套崩溃"，比不恢复更糟。
+        恢复是否真的成功不在这里判断 —— 由调用方的**复检**说话。
+        """
+        for args in _ADB_OOBE_RESTORE_COMMANDS:
+            label = "@adb:" + " ".join(args[1:])
+            try:
+                self._adb_run(list(args), timeout, f"{label}(OOBE标记回写)")
+            except Exception as exc:  # noqa: BLE001 - 逐条降级，不中断其余回写
+                logger.warning("OOBE 标记回写失败 [%s]: %s: %s", label, type(exc).__name__, exc)
 
     def _reset_to_home(self, timeout: int = 15, *, skip_home: bool = False) -> None:
         """用例执行前把设备归位到干净桌面：回桌面 + 清引导弹窗。
@@ -3077,12 +3198,17 @@ class TestRunner:
                 logger.warning("设备就绪预检异常: %s", type(exc).__name__)
 
         if device_not_ready:
+            # skip_reason 必须带上分类：不写的话报告里只有"跳过"两个字，
+            # 上层（插件 failure_classifier）也只能给出 "用例被跳过" 这种无信息量的
+            # detail —— 实测 286 条被连带跳过时，靠报告完全查不出是设备问题。
+            readiness_reason = self._describe_readiness_skip()
             for case in cases:
                 case_results.append(self._annotate_case_instance(CaseResult(
                     case=case,
                     status=CaseStatus.SKIPPED,
                     step_results=[],
                     duration=0.0,
+                    skip_reason=readiness_reason,
                 ), case))
             finished_at = datetime.now()
             skipped_result = SuiteResult(
@@ -3139,6 +3265,7 @@ class TestRunner:
                         status=CaseStatus.SKIPPED,
                         step_results=[],
                         duration=0.0,
+                        skip_reason=_SKIP_REASON_SUITE_SETUP_FAILED,
                     ))
             else:
                 stopped = False
@@ -3146,11 +3273,17 @@ class TestRunner:
                 for i, case in enumerate(cases):
                     if stopped or device_lost:
                         # 剩余用例标记为 SKIPPED (需求 4.4 / 12.2)
+                        # 两种原因要分开写：device_lost 是环境问题（设备掉线、需要人
+                        # 看设备），stopped 是主动停止（正常控制流），归因责任方不同。
                         case_results.append(CaseResult(
                             case=case,
                             status=CaseStatus.SKIPPED,
                             step_results=[],
                             duration=0.0,
+                            skip_reason=(
+                                _SKIP_REASON_DEVICE_LOST if device_lost
+                                else _SKIP_REASON_RUN_STOPPED
+                            ),
                         ))
                         continue
 

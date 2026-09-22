@@ -3133,10 +3133,14 @@ def test_agent_mode_default_still_uses_run(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _readiness_result(ready: bool, classification: str, tolerated: bool = False):
-    """构造 DeviceReadinessResult（真类型，避免 mock 掩盖字段名变更）。"""
+def _readiness_result(ready: bool, classification: str, tolerated: bool = False, **fields):
+    """构造 DeviceReadinessResult（真类型，避免 mock 掩盖字段名变更）。
+
+    `**fields` 透传其余采集字段（如 boot_completed / is_home_foreground）——
+    DEVICE_OOBE 的"真新机 vs flag 被改坏"判定就靠这些字段，不能只给 classification。
+    """
     return DeviceReadinessResult(
-        ready=ready, classification=classification, tolerated=tolerated
+        ready=ready, classification=classification, tolerated=tolerated, **fields
     )
 
 
@@ -4153,6 +4157,136 @@ class TestRunSuiteReadinessRecovery:
         assert "尝试恢复" in caplog.text
         assert "设备已恢复就绪" in caplog.text
         assert "跳过全部用例" not in caplog.text
+
+    def test_stale_oobe_flags_are_restored_and_cases_run(self, caplog):
+        """已激活设备被用例改坏 OOBE 标记 → 回写标记后救回，用例照常全跑。
+
+        线上回归（2026-09-21 整机 daily 冒烟 CO9MDAYA17000004）：`app-oobe` 的用例
+        setup 把 `device_provisioned` / `user_setup_complete` 置 0 测开机向导，
+        teardown 却从不回写。结果同一轮里**剩余 34 个套件预检全判 DEVICE_OOBE、
+        整套 SKIPPED** —— 319 条只跑了 33 条、286 条被连带跳过，平台侧还显示 PASS。
+
+        判据是"已 boot_completed 且前台是桌面"：设备都跑到桌面了，
+        provisioned=0 只可能是被写回去的（真 OOBE 态到不了桌面）。
+        """
+        suite = _make_suite()
+        agent = _make_agent()
+        checker = _SequenceReadinessChecker(
+            _readiness_result(
+                ready=False,
+                classification=DEVICE_OOBE,
+                boot_completed="1",
+                device_provisioned="0",
+                user_setup_complete="0",
+                is_home_foreground=True,
+            ),
+            _readiness_result(ready=True, classification=DEVICE_READY),
+        )
+        runner = _readiness_runner(checker, agent)
+        runner._reset_to_home = MagicMock()
+        restore = MagicMock()
+        runner._restore_oobe_flags = restore
+
+        with patch("autoglm_test.runner.TestCaseLoader") as MockLoader:
+            MockLoader.return_value.load_suite.return_value = suite
+            with caplog.at_level("INFO"):
+                result = runner.run_suite("fake_path.yaml")
+
+        assert restore.called                        # 真的回写了 OOBE 标记
+        assert checker.calls == 2                    # 首检 + 复检
+        assert result.total == 2
+        assert result.passed == 2
+        assert result.skipped == 0                   # 关键：不再整套跳过
+        assert "标记被用例改坏" in caplog.text
+        assert "跳过全部用例" not in caplog.text
+
+    def test_restore_oobe_flags_writes_back_provisioning_settings(self):
+        """回写动作落到具体 adb 命令上；单条失败不影响其余（逐条降级）。"""
+        runner = _readiness_runner(_FakeReadinessChecker(
+            _readiness_result(ready=True, classification=DEVICE_READY)
+        ))
+        calls: list[list[str]] = []
+
+        def fake_adb(args, timeout, label):
+            calls.append(list(args))
+            if "user_setup_complete" in args:
+                raise RuntimeError("需要 WRITE_SECURE_SETTINGS")
+            return ""
+
+        runner._adb_run = fake_adb
+        runner._restore_oobe_flags()          # 不得抛出
+
+        flat = [" ".join(c) for c in calls]
+        assert any("global device_provisioned 1" in f for f in flat)
+        assert any("secure user_setup_complete 1" in f for f in flat)
+        assert any("global setup_wizard_has_run 1" in f for f in flat)
+        assert any("setprop persist.sys.oobe 0" in f for f in flat)
+
+    @pytest.mark.parametrize(
+        ("boot_completed", "is_home"),
+        [
+            ("1", False),   # 前台是向导页 → 真 OOBE
+            ("1", None),    # 前台解析不到 → 没证据，不动手
+            (None, True),   # 没 boot_completed 证据 → 不动手
+        ],
+    )
+    def test_genuine_oobe_is_still_not_recovered(self, boot_completed, is_home, caplog):
+        """真·未走完 OOBE（或证据不足）仍照旧不恢复 —— 硬写标记会跳过真实初始化。"""
+        suite = _make_suite()
+        agent = _make_agent()
+        checker = _FakeReadinessChecker(
+            _readiness_result(
+                ready=False,
+                classification=DEVICE_OOBE,
+                boot_completed=boot_completed,
+                is_home_foreground=is_home,
+            )
+        )
+        runner = _readiness_runner(checker, agent)
+        restore = MagicMock()
+        runner._restore_oobe_flags = restore
+        reset = MagicMock()
+        runner._reset_to_home = reset
+
+        with patch("autoglm_test.runner.TestCaseLoader") as MockLoader:
+            MockLoader.return_value.load_suite.return_value = suite
+            with caplog.at_level("WARNING"):
+                result = runner.run_suite("fake_path.yaml")
+
+        assert not restore.called
+        assert not reset.called
+        assert checker.calls == 1
+        assert result.skipped == 2
+        assert "不做自动恢复" in caplog.text
+
+    def test_readiness_skip_carries_reason(self):
+        """整套因设备未就绪跳过时，每条用例都要带可读的 skip_reason。
+
+        原先这条路径构造 CaseResult 不带 skip_reason，报告里只有"跳过"两个字，
+        上层插件也只能给出"用例被跳过" —— 286 条被跳过时靠报告查不出任何原因。
+        """
+        suite = _make_suite()
+        checker = _FakeReadinessChecker(
+            _readiness_result(
+                ready=False,
+                classification=DEVICE_OOBE,
+                boot_completed=None,
+                device_provisioned="0",
+                user_setup_complete="0",
+            )
+        )
+        runner = _readiness_runner(checker, _make_agent())
+
+        with patch("autoglm_test.runner.TestCaseLoader") as MockLoader:
+            MockLoader.return_value.load_suite.return_value = suite
+            result = runner.run_suite("fake_path.yaml")
+
+        assert result.skipped == 2
+        for case_result in result.case_results:
+            reason = case_result.skip_reason
+            assert reason.startswith("DEVICE_NOT_READY:")   # 供上层归因用的前缀
+            assert DEVICE_OOBE in reason                    # 分类要能看到
+            assert "provisioned=0" in reason                # 判定依据要能看到
 
     def test_oobe_is_not_recovered_and_still_blocks(self, caplog):
         """OOBE 未完成不做自动恢复：adb 层救不了，硬跑只会得到一堆假失败。"""

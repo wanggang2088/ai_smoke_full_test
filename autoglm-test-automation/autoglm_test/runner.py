@@ -390,26 +390,60 @@ _SKIP_REASON_SUITE_SETUP_FAILED = "DEVICE_NOT_READY: 套件 setup 失败，本�
 _SKIP_REASON_RUN_STOPPED = "执行被主动停止，剩余用例未执行"
 
 
-def _is_stale_oobe_state(result: Any) -> bool:
+# 本进程内**曾观察到已激活**（device_provisioned=1 且 user_setup_complete=1）的设备序列号。
+#
+# 这是区分"真·新机"与"被用例改坏"的**最可靠证据**：同一轮冒烟里先看到设备已激活、
+# 后面又变成未激活，只可能是执行过程中被写回去的 —— 真新机不可能反向变化。
+#
+# **为什么必须是进程级而不是 TestRunner 实例级**：插件对**每个套件新建一个 TestRunner**
+# （见 plugin.py 的套件循环里 build_runner），实例级状态跨不过套件边界，
+# 而这个判定恰恰需要"上一个套件时设备还是好的"这个跨套件事实。
+# 按 serial 归集，避免同机多设备并行时互相串。
+_PROVISIONED_OBSERVED: set = set()
+
+
+def _note_provisioned_state(device_id: Any, result: Any) -> None:
+    """记录"这台设备本轮曾被观察到已激活"。无 serial 或字段缺失时什么都不做。"""
+    serial = str(device_id or "").strip()
+    if not serial:
+        return
+    provisioned = str(getattr(result, "device_provisioned", "") or "").strip()
+    user_setup = str(getattr(result, "user_setup_complete", "") or "").strip()
+    if provisioned == "1" and user_setup == "1":
+        _PROVISIONED_OBSERVED.add(serial)
+
+
+def _is_stale_oobe_state(result: Any, device_id: Any = None) -> bool:
     """判断 DEVICE_OOBE 是否属于"已激活设备被改坏 flag"（可回写恢复）。
 
     两种 DEVICE_OOBE 必须分开，否则要么救不了、要么把真新机搞得更糟：
 
     | 场景 | 现象 | 该怎么办 |
     |------|------|---------|
-    | **真·未走完 OOBE**（刚刷机） | 前台是 SetupWizard 等向导页 | **不碰**，交刷机/跳 OOBE 流程 |
-    | **flag 被用例改坏** | 已开机完成、前台停在**桌面**，flag 却是 0 | 回写 flag 即可救回 |
+    | **真·未走完 OOBE**（刚刷机） | 从未观察到已激活，前台也不是桌面 | **不碰**，交刷机/跳 OOBE 流程 |
+    | **flag 被用例改坏** | 本轮曾见它已激活，或已开机完成且停在桌面 | 回写 flag 即可救回 |
 
-    判据取"已 boot_completed **且**前台是桌面"：设备都已经跑到桌面了，
-    `device_provisioned=0` 只可能是被人为写回去的（正常 OOBE 态根本到不了桌面）。
-    用已采集的只读字段判断，不额外发 adb 命令。
+    满足 `boot_completed=1` 后，下面**任一**条成立即判定为"被改坏"：
 
-    `is_home_foreground` 为 None（前台解析失败）时保守返回 False —— 拿不到证据就不动手。
+    1. **本轮曾观察到该设备已激活**（`_PROVISIONED_OBSERVED`）—— 最强证据，
+       已激活不可能自己变回未激活；
+    2. 前台是**桌面** —— 正常 OOBE 态到不了桌面。
+
+    **为什么不能只看第 2 条**（2026-09-23 实测踩到）：设备被 `app-oobe` 改坏后
+    前台停在 `com.transsion.personalization/.homepage.PersonalizationHome`，
+    既不是桌面也不是向导页，`is_home_foreground=False` → 只看前台就判不出来，
+    自愈不触发、后续 34 个套件照旧整套跳过。而同一轮里 `OOBE` 套件自己的预检
+    明明是 `DEVICE_READY (provisioned=1 setup=1)` —— 那个事实才是可靠依据。
+
+    证据都不足时保守返回 False：宁可不动手，也不能把真新机的初始化流程跳过去。
     """
     if getattr(result, "classification", "") != DEVICE_OOBE:
         return False
     if str(getattr(result, "boot_completed", "") or "").strip() != "1":
         return False
+    serial = str(device_id or "").strip()
+    if serial and serial in _PROVISIONED_OBSERVED:
+        return True
     return getattr(result, "is_home_foreground", None) is True
 
 # 手势导航「底部上滑回桌面」：@adb:swipe_up_home
@@ -2094,7 +2128,7 @@ class TestRunner:
         classification = getattr(result, "classification", "")
         # DEVICE_OOBE 只在"已激活设备被用例改坏 flag"时恢复（见 _is_stale_oobe_state）；
         # 真·未走完 OOBE 的新机仍照旧不碰。
-        stale_oobe = _is_stale_oobe_state(result)
+        stale_oobe = _is_stale_oobe_state(result, self.config.device_id)
         if classification not in _RECOVERABLE_READINESS_CLASSIFICATIONS and not stale_oobe:
             logger.warning(
                 "设备就绪预检未通过（%s），该分类不做自动恢复（需刷机/跳 OOBE）",
@@ -2104,8 +2138,8 @@ class TestRunner:
 
         if stale_oobe:
             logger.warning(
-                "设备就绪预检未通过（%s），但已 boot_completed 且前台是桌面 —— "
-                "判定为用户初始化标记被用例改坏（而非真·未走完 OOBE），"
+                "设备就绪预检未通过（%s），但已 boot_completed，且本轮曾观察到该设备已激活"
+                "（或前台仍是桌面）—— 判定为用户初始化标记被用例改坏（而非真·未走完 OOBE），"
                 "尝试恢复：回写 device_provisioned / user_setup_complete + 唤醒解锁回桌面",
                 classification,
             )
@@ -2125,6 +2159,9 @@ class TestRunner:
         except Exception as exc:  # noqa: BLE001 - 复检异常时保留原结果，照旧拦截
             logger.warning("设备就绪复检异常: %s: %s", type(exc).__name__, exc)
             return result
+        # 复检结果同样记档：回写成功后这台设备重新变成"已激活"，
+        # 后续套件若再被改坏，仍能凭这条记录判出来。
+        _note_provisioned_state(self.config.device_id, recovered)
 
         # 恢复过程留档：分类前后值 + 是否恢复成功，一起进诊断产物，
         # 否则报告里只看到最终 DEVICE_READY，看不出中间被救过一次。
@@ -3175,6 +3212,12 @@ class TestRunner:
         if self.device_readiness_checker is not None:
             try:
                 self._device_readiness_result = self.device_readiness_checker.check()
+                # 记录"这台设备本轮曾被观察到已激活"。必须在**判定之前**记，
+                # 且每个套件都记 —— 它是后续套件区分"真新机"与"被用例改坏"的唯一依据
+                # （见 _is_stale_oobe_state）。
+                _note_provisioned_state(
+                    self.config.device_id, self._device_readiness_result
+                )
                 if not getattr(self._device_readiness_result, "ready", False):
                     # 能恢复的先恢复：应用门禁不跑刷机插件，设备是"上一轮用完"的状态
                     # （灭屏/锁屏/停在别的应用），拦下来等于什么都没验。

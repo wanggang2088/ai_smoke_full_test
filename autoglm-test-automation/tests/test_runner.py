@@ -4200,6 +4200,78 @@ class TestRunSuiteReadinessRecovery:
         assert "标记被用例改坏" in caplog.text
         assert "跳过全部用例" not in caplog.text
 
+    def test_stale_oobe_recovered_even_when_foreground_is_not_home(self, caplog):
+        """本轮曾见设备已激活 → 即便前台**不是桌面**也要判成"被改坏"并救回。
+
+        线上回归（2026-09-23 run ef137599…）：`app-oobe` 跑完后设备停在
+        `com.transsion.personalization/.homepage.PersonalizationHome`，
+        既不是桌面也不是向导页 → `is_home_foreground=False`。
+        只看前台的判据不触发，结果 34 个套件、296 条用例照旧整套跳过。
+        而同一轮里 OOBE 套件自己的预检明明是 DEVICE_READY(provisioned=1 setup=1)，
+        那个事实才是可靠依据。
+        """
+        import autoglm_test.runner as runner_module
+
+        serial = "CO9MDAYA17000001"
+        runner_module._PROVISIONED_OBSERVED.discard(serial)
+
+        # 先模拟"前一个套件预检到设备已激活"
+        runner_module._note_provisioned_state(
+            serial,
+            _readiness_result(
+                ready=True, classification=DEVICE_READY,
+                boot_completed="1", device_provisioned="1", user_setup_complete="1",
+            ),
+        )
+
+        broken = _readiness_result(
+            ready=False,
+            classification=DEVICE_OOBE,
+            boot_completed="1",
+            device_provisioned="0",
+            user_setup_complete="0",
+            is_home_foreground=False,          # 关键：前台不是桌面
+            foreground_activity="com.transsion.personalization/.homepage.PersonalizationHome",
+        )
+        try:
+            assert runner_module._is_stale_oobe_state(broken, serial) is True
+            # 没有"曾已激活"这条证据时，同样的结果不该被判成可恢复
+            assert runner_module._is_stale_oobe_state(broken, "OTHER-SERIAL") is False
+        finally:
+            runner_module._PROVISIONED_OBSERVED.discard(serial)
+
+    def test_provisioned_observation_is_recorded_across_suites(self):
+        """预检一旦看到 provisioned=1 且 setup=1 就记档，供后续套件判定。
+
+        这个记档必须是**进程级**的：插件对每个套件新建 TestRunner，
+        实例级状态跨不过套件边界，而判定恰恰需要"上个套件设备还是好的"。
+        """
+        import autoglm_test.runner as runner_module
+
+        serial = "TEST-PROV-OBSERVE"
+        runner_module._PROVISIONED_OBSERVED.discard(serial)
+        try:
+            # 未激活的结果不记档
+            runner_module._note_provisioned_state(
+                serial,
+                _readiness_result(
+                    ready=False, classification=DEVICE_OOBE,
+                    device_provisioned="0", user_setup_complete="0",
+                ),
+            )
+            assert serial not in runner_module._PROVISIONED_OBSERVED
+
+            runner_module._note_provisioned_state(
+                serial,
+                _readiness_result(
+                    ready=True, classification=DEVICE_READY,
+                    device_provisioned="1", user_setup_complete="1",
+                ),
+            )
+            assert serial in runner_module._PROVISIONED_OBSERVED
+        finally:
+            runner_module._PROVISIONED_OBSERVED.discard(serial)
+
     def test_restore_oobe_flags_writes_back_provisioning_settings(self):
         """回写动作落到具体 adb 命令上；单条失败不影响其余（逐条降级）。"""
         runner = _readiness_runner(_FakeReadinessChecker(

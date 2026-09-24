@@ -1028,8 +1028,28 @@ class TestRunner:
                     shot = self.screenshot_manager.capture(f"after_{step.action[:20]}")
                     screenshots.append(shot.path)
                     # 需求 16：对执行后截图做质量诊断（黑屏/链路异常/连续相同帧）。
+                    #
+                    # **只有视觉断言才允许黑屏恢复**（实测 run 26635f85 的教训）：
+                    # 恢复动作会发 WAKEUP 把屏幕点亮，而 framework-power 这类用例
+                    # 恰恰**以灭屏为验证目标** —— `input keyevent 26` 灭屏成功后，
+                    # 诊断判 TRUE_BLACK_SCREEN → 唤醒重拍 → 屏幕又亮 →
+                    # 后面读 mWakefulness/mScreenState 的断言判否。
+                    # 报告上是"灭屏那步 passed、下一步却说屏幕亮着"，自相矛盾极难查；
+                    # 而且它是**竞态**：断言 within 轮询若抢在恢复前读到 Asleep 就过，
+                    # 所以同一条用例能连续 20 次通过、某次全挂（见 NAS case_stats）。
+                    #
+                    # 判据用"断言要不要看图"而不是"动作像不像灭屏"：
+                    #   visual → 裁判要看图，黑图会被一本正经判否，必须救；
+                    #   cmd    → 读 adb 值，压根不看图，救了纯属副作用；
+                    #   luma   → 读的是区域亮度，唤醒会直接篡改被测量的对象；
+                    #   none   → 没有断言，没人看这张图。
+                    # 失败的那条用例里灭屏步正是 assertion_type=none（断言在后续步骤），
+                    # 所以不能只豁免 cmd。
+                    allow_black_recovery = contract.assertion_type == "visual"
                     if self.screenshot_diagnostics is not None:
-                        screenshot_diagnosis = self._diagnose_shot(shot)
+                        screenshot_diagnosis = self._diagnose_shot(
+                            shot, allow_recovery=allow_black_recovery
+                        )
                         # 诊断判近黑时会回调 _recapture_after_wake（唤醒解锁 + 重拍），
                         # 恢复图也记进 screenshots，报告里才看得出发生过恢复。
                         if self._last_recovery_shot is not None:
@@ -1272,7 +1292,9 @@ class TestRunner:
             return f"模型 API 预检未通过（{result.classification}），跳过自然语言步骤"
         return None
 
-    def _diagnose_shot(self, shot: Any) -> dict[str, Any] | None:
+    def _diagnose_shot(
+        self, shot: Any, *, allow_recovery: bool = True
+    ) -> dict[str, Any] | None:
         """对一张截图做质量诊断（需求 16）。异常降级为 None，绝不影响步骤成败。
 
         **不再把套件开场的 readiness 快照当实时状态**（原实现的 bug）：
@@ -1280,13 +1302,19 @@ class TestRunner:
         套件跑 30 分钟，开场的亮屏状态对第 20 分钟的截图没有参考价值 —— run 3bb0a65e
         里 interactive 恒为 True、screen_on 恒为 None，恰好把"执行途中息屏"盖掉。
         改成传 `device_state` 惰性回调：只有判定近黑时才实时读一次 dumpsys。
+
+        `allow_recovery=False` 时近黑不做唤醒重拍（见 ScreenshotDiagnostics.analyze）。
+        调用方按"本步断言要不要看图"传值：黑屏恢复的**唯一目的**是别让视觉裁判看黑图，
+        断言不看图时那次唤醒纯属副作用，还会破坏灭屏类用例要验的状态。
         """
         try:
             import base64
 
             png = base64.b64decode(shot.base64_content) if shot.base64_content else b""
             diag = self.screenshot_diagnostics.analyze(
-                png, device_state=self._read_device_screen_state
+                png,
+                device_state=self._read_device_screen_state,
+                allow_recovery=allow_recovery,
             )
             return diag.to_dict()
         except Exception as exc:  # noqa: BLE001

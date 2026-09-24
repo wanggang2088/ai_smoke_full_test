@@ -146,11 +146,16 @@ def _step(assertion: str = "") -> TestStep:
 class TestUnrecoveredBlackScreenBecomesError:
     """救不回来的黑屏必须判 ERROR —— 那是 platform_failure 的入口。"""
 
+    # 这几条都带**视觉断言**：黑屏恢复的存在意义就是"别让裁判看黑图"，
+    # 所以它只在 assertion_type=visual 时才触发（见 runner 里 allow_black_recovery
+    # 的注释、以及下面 TestRecoverySuppressedWhenAssertionIgnoresScreenshot）。
+    # 原先这里用无断言的 _step()，那只是图省事的载体；断言类型成为判据后必须写明，
+    # 否则测的是"被豁免"的路径，和 docstring 描述的意图不符。
     def test_step_marked_error_with_contract_prefix(self, tmp_path):
         """全黑 + 唤醒后仍全黑 → ERROR，消息带跨包契约前缀。"""
         runner, mgr, _ = _make_runner(tmp_path, [BLACK, BLACK])
 
-        result = runner._execute_step(_step())
+        result = runner._execute_step(_step("页面显示搜索框"))
 
         assert result.status == StepStatus.ERROR
         assert result.error_message.startswith(BLACK_SCREEN_UNRECOVERED_PREFIX)
@@ -163,7 +168,7 @@ class TestUnrecoveredBlackScreenBecomesError:
         """
         runner, _, _ = _make_runner(tmp_path, [BLACK, BLACK], screen_state="OFF")
 
-        result = runner._execute_step(_step())
+        result = runner._execute_step(_step("页面显示搜索框"))
 
         assert "屏幕已熄灭" in result.error_message
         assert "screen_on=False" in result.error_message
@@ -225,7 +230,7 @@ class TestRecoveredBlackScreen:
         """恢复图路径要进 screenshots，报告里能看到"黑屏 → 恢复后"这一对。"""
         runner, _, _ = _make_runner(tmp_path, [BLACK, BRIGHT])
 
-        result = runner._execute_step(_step())
+        result = runner._execute_step(_step("页面显示搜索框"))
 
         assert len(result.screenshots) == 2, f"缺恢复图: {result.screenshots}"
         assert "black_screen_recovery" in result.screenshots[1]
@@ -234,7 +239,7 @@ class TestRecoveredBlackScreen:
         """恢复必须用 KEYCODE_WAKEUP：POWER 在亮屏时会把屏幕关掉。"""
         runner, _, adb_calls = _make_runner(tmp_path, [BLACK, BRIGHT])
 
-        runner._execute_step(_step())
+        runner._execute_step(_step("页面显示搜索框"))
 
         flat = " | ".join(" ".join(c) for c in adb_calls)
         assert "KEYCODE_WAKEUP" in flat
@@ -353,3 +358,124 @@ def test_prefix_matches_plugin_contract():
     插件包在另一个工程、不随框架分发，只能靠这条断言把字面值锁死。
     """
     assert BLACK_SCREEN_UNRECOVERED_PREFIX == "BLACK_SCREEN_UNRECOVERED:"
+
+
+class TestRecoverySuppressedWhenAssertionIgnoresScreenshot:
+    """回归 run 26635f85：黑屏恢复不能破坏"以灭屏为验证目标"的用例。
+
+    事故链（LK7KDEVA17000031，MTK/高通都复现）：
+      1. 用例 `@adb:shell input keyevent 26` 成功灭屏，该步 passed；
+      2. 执行后截图全黑 → 诊断判 TRUE_BLACK_SCREEN；
+      3. 回调 `_recapture_after_wake` 发 KEYCODE_WAKEUP，**把屏幕又点亮**；
+      4. 紧接着的命令断言读 mWakefulness/mScreenState → Awake/ON → 判否。
+    报告上表现为"灭屏那步 passed、下一步却说屏幕是亮的"，自相矛盾极难定位；
+    截图序列能看到 灭屏 → black_screen_recovery 又亮屏 这一对。
+
+    而且它是**竞态**：断言自带 within 轮询，抢在恢复动作之前读到 Asleep 就通过。
+    NAS case_stats 里这两条用例曾连续 20 次全通过（20 台设备），某次却全挂 ——
+    正是这个竞态，不是机型差异，也不是用例写错。
+
+    判据是"本步断言要不要看图"，不是"动作像不像灭屏"：
+    失败用例的灭屏步 assertion 为空（assertion_type=none），断言在后续步骤，
+    所以只豁免 cmd 类型是不够的。
+    """
+
+    def test_no_assertion_black_screen_not_woken(self, tmp_path):
+        """assertion_type=none：没人看这张图，不该唤醒（正是事故现场）。"""
+        runner, mgr, adb_calls = _make_runner(tmp_path, [BLACK, BRIGHT])
+
+        result = runner._execute_step(_step())
+
+        flat = " | ".join(" ".join(c) for c in adb_calls)
+        assert "KEYCODE_WAKEUP" not in flat, "灭屏被框架唤醒了，会毁掉后续状态断言"
+        assert mgr.captured_labels == ["after_@adb:home"], "不该有恢复重拍"
+        assert result.status == StepStatus.PASSED, "预期内的黑屏不该判 ERROR"
+
+    def test_cmd_assertion_black_screen_not_woken(self, tmp_path):
+        """命令断言读 adb 值、压根不看图 → 恢复纯属副作用。"""
+        runner, mgr, adb_calls = _make_runner(tmp_path, [BLACK, BRIGHT])
+        step = _step("@adb:shell dumpsys power | grep -c mWakefulness=Asleep => gt 0")
+
+        runner._execute_step(step)
+
+        flat = " | ".join(" ".join(c) for c in adb_calls)
+        assert "KEYCODE_WAKEUP" not in flat
+        assert mgr.captured_labels == ["after_@adb:home"]
+
+    def test_luma_assertion_black_screen_not_woken(self, tmp_path):
+        """亮度断言测的就是暗 —— 唤醒会直接篡改被测量的对象。"""
+        runner, mgr, adb_calls = _make_runner(tmp_path, [BLACK, BRIGHT])
+        step = _step("@luma:full => lt 10")
+
+        runner._execute_step(step)
+
+        flat = " | ".join(" ".join(c) for c in adb_calls)
+        assert "KEYCODE_WAKEUP" not in flat
+        assert mgr.captured_labels == ["after_@adb:home"]
+
+    def test_suppressed_black_screen_never_marked_error(self, tmp_path):
+        """豁免时即便"仍然全黑"也不判 ERROR：这黑屏是用例要的结果。"""
+        runner, _, _ = _make_runner(tmp_path, [BLACK, BLACK])
+
+        result = runner._execute_step(_step())
+
+        assert result.status == StepStatus.PASSED
+        assert not (result.error_message or "")
+
+    def test_visual_assertion_still_recovers(self, tmp_path):
+        """另一侧不能修坏：视觉断言要看图，黑屏必须照旧唤醒重拍。"""
+        checker = _StubChecker(passed=True)
+        runner, mgr, adb_calls = _make_runner(tmp_path, [BLACK, BRIGHT], checker=checker)
+
+        result = runner._execute_step(_step("页面显示搜索框"))
+
+        flat = " | ".join(" ".join(c) for c in adb_calls)
+        assert "KEYCODE_WAKEUP" in flat, "视觉断言的黑屏恢复被误关掉了"
+        assert "black_screen_recovery" in mgr.captured_labels[1]
+        assert result.status == StepStatus.PASSED
+        assert checker.seen == [BRIGHT], "裁判仍应看到恢复后的亮图"
+
+    def test_visual_assertion_unrecovered_still_errors(self, tmp_path):
+        """视觉断言 + 救不回来 → 仍要判 ERROR（platform_failure 入口不能丢）。"""
+        checker = _StubChecker(passed=False)
+        runner, _, _ = _make_runner(tmp_path, [BLACK, BLACK], checker=checker)
+
+        result = runner._execute_step(_step("页面显示搜索框"))
+
+        assert result.status == StepStatus.ERROR
+        assert result.error_message.startswith(BLACK_SCREEN_UNRECOVERED_PREFIX)
+        assert checker.seen == []
+
+
+class TestRecoverySuppressedFlagInDiagnosis:
+    """诊断结果要能区分"没救"和"刻意不救"，否则排查会以为机制又失效了。"""
+
+    def test_flag_set_when_suppressed(self):
+        from autoglm_test.screenshot_diagnostics import (
+            TRUE_BLACK_SCREEN,
+            ScreenshotDiagnostics,
+        )
+
+        d = ScreenshotDiagnostics(recapture=lambda: BRIGHT.encode())
+        r = d.analyze(
+            base64.b64decode(BLACK), screen_on=False, interactive=False,
+            allow_recovery=False,
+        )
+
+        assert r.classification == TRUE_BLACK_SCREEN
+        assert r.recovery_suppressed is True
+        assert r.recaptured is False
+        assert r.needs_manual_analysis is False
+        assert r.to_dict()["recovery_suppressed"] is True
+
+    def test_flag_absent_when_recovery_allowed(self):
+        from autoglm_test.screenshot_diagnostics import ScreenshotDiagnostics
+
+        d = ScreenshotDiagnostics(recapture=lambda: base64.b64decode(BRIGHT))
+        r = d.analyze(
+            base64.b64decode(BLACK), screen_on=False, interactive=False,
+            allow_recovery=True,
+        )
+
+        assert r.recovery_suppressed is False
+        assert r.recaptured is True

@@ -40,6 +40,11 @@ class ScreenshotDiagnosis:
     error_type: str | None = None
     needs_manual_analysis: bool = False
     recaptured: bool = False
+    # 近黑但**刻意没做**唤醒重拍（调用方传 allow_recovery=False）。
+    # 与 recaptured=False 区分开：后者可能是"没注入 recapture 回调"，
+    # 这个明确表示"这一步的黑屏是预期的，不该救"。报告里要能看出差别，
+    # 否则排查的人会以为恢复机制又没生效。
+    recovery_suppressed: bool = False
     screen_on: bool | None = None
     interactive: bool | None = None
     events: list[str] = field(default_factory=list)
@@ -59,6 +64,7 @@ class ScreenshotDiagnosis:
             "error_type": self.error_type,
             "needs_manual_analysis": self.needs_manual_analysis,
             "recaptured": self.recaptured,
+            "recovery_suppressed": self.recovery_suppressed,
             "screen_on": self.screen_on,
             "interactive": self.interactive,
             "events": list(self.events),
@@ -104,6 +110,7 @@ class ScreenshotDiagnostics:
         interactive: bool | None = None,
         capture_error: BaseException | str | None = None,
         device_state: Callable[[], tuple[bool | None, bool | None]] | None = None,
+        allow_recovery: bool = True,
     ) -> ScreenshotDiagnosis:
         """分析一张截图并返回诊断结果。
 
@@ -123,6 +130,17 @@ class ScreenshotDiagnostics:
                 同一组 screen_on/interactive —— 套件跑 30 分钟，开场那一刻的
                 亮屏状态对第 20 分钟的截图毫无参考价值，反而会把"执行途中息屏"
                 这个真相盖掉（实测那轮 interactive 恒为 True）。
+            allow_recovery: 近黑时是否允许触发"唤醒解锁 + 重拍"的恢复动作。
+
+                **必须能关掉**：恢复动作会把屏幕点亮，而这对**以灭屏为验证目标**的
+                用例是破坏性的。实测 run 26635f85（LK7KDEVA17000031）：
+                `@adb:shell input keyevent 26` 成功灭屏 → 本诊断判 TRUE_BLACK_SCREEN
+                → 回调 runner._recapture_after_wake 发 WAKEUP 把屏幕又点亮
+                → 紧接着的状态断言读到 mWakefulness=Awake / mScreenState=ON 判否。
+                报告上表现为"灭屏那步 passed，后一步却说屏幕是亮的"，自相矛盾、极难查；
+                截图序列里能看到 灭屏 → black_screen_recovery 又亮屏 这一对。
+                是否恢复由调用方按"这一步的断言要不要看图"决定（见
+                runner._diagnose_shot）。
         """
         if capture_error is not None:
             return self._link_error("adb_capture", _type_name(capture_error),
@@ -163,11 +181,15 @@ class ScreenshotDiagnostics:
                 diag.classification = TRUE_BLACK_SCREEN
             else:
                 diag.classification = BLACK_FRAME_AMBIGUOUS
-            self._maybe_recapture(diag, screen_on, interactive)
+            self._maybe_recapture(diag, screen_on, interactive, allow_recovery)
         return diag
 
     def _maybe_recapture(
-        self, diag: ScreenshotDiagnosis, screen_on: bool | None, interactive: bool | None
+        self,
+        diag: ScreenshotDiagnosis,
+        screen_on: bool | None,
+        interactive: bool | None,
+        allow_recovery: bool = True,
     ) -> None:
         """近黑帧：触发一次重新截图，仍近黑则 needs_manual_analysis=True。
 
@@ -177,7 +199,21 @@ class ScreenshotDiagnostics:
 
         ``needs_manual_analysis=True`` 是"恢复也没救回来"的标记，
         runner 据此把该步判 ERROR（platform_failure），不把黑图交给视觉裁判。
+
+        ``allow_recovery=False`` **只对 TRUE_BLACK_SCREEN 生效**，记
+        ``recovery_suppressed`` 后直接返回：那是"屏幕真的灭了"，恢复动作
+        （WAKEUP）会把它点亮，对灭屏类用例是破坏性的。
+        此时 ``needs_manual_analysis`` 保持 False —— 预期的黑屏不该判 ERROR。
+
+        BLACK_FRAME_AMBIGUOUS **一律照常恢复**，不受 allow_recovery 影响：
+        它是"屏幕亮着却抓到黑图"，属于截图链路/合成层故障，重拍是唯一的识别手段；
+        而且此时屏幕本就是亮的，WAKEUP 幂等、没有副作用。把它一起豁免会让
+        截图链路问题彻底失去检出口（那才是最该被看见的环境故障）。
         """
+        if not allow_recovery and diag.classification == TRUE_BLACK_SCREEN:
+            diag.recovery_suppressed = True
+            logger.debug("屏幕已灭且本步断言不看图，跳过唤醒重拍（黑屏是预期结果）")
+            return
         if self._recapture is None:
             return
         try:

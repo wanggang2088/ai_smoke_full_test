@@ -220,6 +220,16 @@ class DeviceReadinessChecker:
 
         boot_completed = self._safe("getprop_boot", lambda: self._getprop("sys.boot_completed"), raw)
         power_dump = self._safe("dumpsys_power", lambda: self._adb(["shell", "dumpsys", "power"]), raw)
+        # 亮屏状态必须**同时**看 dumpsys display（实测 2026-09-23 run 3bb0a65e）：
+        # CO9m-17.0.0.036 的 dumpsys power 里 `Display Power:` 后面跟的是对象地址
+        # （`PowerManagerService$2@7f23629`）而不是 `state=ON`，也没有 mScreenOn /
+        # mInteractive —— 于是 _parse_screen_on 恒返回 None，黑屏判定失去了最关键的一路
+        # 输入：screenshot_diagnostics 拿 screen_on=None 算出 device_awake=False，
+        # 把所有近黑帧都定性成 True_Black_Screen 且**跳过重拍**（那轮 61 张全黑图
+        # recaptured 全是 false）。亮屏状态只在 dumpsys display 的 mScreenState= 里。
+        display_dump = self._safe(
+            "dumpsys_display", lambda: self._adb(["shell", "dumpsys", "display"]), raw
+        )
         window_dump = self._safe("dumpsys_window", lambda: self._adb(["shell", "dumpsys", "window"]), raw)
         activity_dump = self._safe(
             "dumpsys_activity",
@@ -237,7 +247,7 @@ class DeviceReadinessChecker:
             raw,
         )
 
-        screen_on = _parse_screen_on(power_dump)
+        screen_on = _parse_screen_on(power_dump, display_dump)
         interactive = _parse_interactive(power_dump)
         keyguard_locked = _parse_keyguard_locked(window_dump)
         foreground_activity = _parse_foreground_activity(activity_dump)
@@ -368,20 +378,41 @@ def _clean(text: str | None) -> str | None:
     return t or None
 
 
-def _parse_screen_on(power_dump: str) -> bool | None:
-    """从 dumpsys power 解析亮屏状态。解析不到返回 None。"""
+def _parse_screen_on(power_dump: str, display_dump: str = "") -> bool | None:
+    """从 dumpsys power / dumpsys display 解析亮屏状态。解析不到返回 None。
+
+    **必须同时看 dumpsys display**（实测 run 3bb0a65e，CO9m-17.0.0.036）：
+    该 ROM 的 dumpsys power 里 ``Display Power:`` 后面是对象地址而非 ``state=ON``，
+    且不含 ``mScreenOn`` / ``mInteractive``，只翻 power 会恒返回 None。
+    恒 None 的代价不是"少一个字段"：``screenshot_diagnostics`` 用
+    ``(screen_on is True) and (interactive is True)`` 判设备是否醒着，None 会让
+    所有近黑帧都被定性成 True_Black_Screen 并**跳过重拍**，黑屏因此永远得不到恢复。
+
+    ``mScreenState`` 取值是 ON / OFF / DOZE / DOZE_SUSPEND / UNKNOWN；
+    只有 ON 算亮屏 —— DOZE（AOD）下 screencap 同样是近黑的，不能当亮屏。
+    """
+    import re
+
+    # 优先 dumpsys display 的 mScreenState：这是唯一在各 ROM 上都稳定存在的字段
+    if display_dump:
+        m = re.search(r"mscreenstate=(\w+)", display_dump.lower())
+        if m:
+            return m.group(1) == "on"
     if not power_dump:
         return None
     low = power_dump.lower()
-    # 优先 "Display Power: state=ON/OFF"
-    import re
+    # 次选 "Display Power: state=ON/OFF"（AOSP 原生格式）
     m = re.search(r"display power:\s*state=(\w+)", low)
     if m:
         return m.group(1) == "on"
-    # 次选 mScreenOn=true/false
+    # 再次选 mScreenOn=true/false（老版本）
     m = re.search(r"mscreenon=(true|false)", low)
     if m:
         return m.group(1) == "true"
+    # 兜底：power dump 里也可能带 mScreenState（部分厂商把 display 段并进来了）
+    m = re.search(r"mscreenstate=(\w+)", low)
+    if m:
+        return m.group(1) == "on"
     return None
 
 

@@ -137,3 +137,98 @@ class TestConsecutiveFrames:
         d.analyze(png, screen_on=True, interactive=True)
         r = d.analyze(png, screen_on=True, interactive=True)
         assert UNCHANGED_FRAME_AFTER_ACTION not in r.events
+
+
+class TestTrueBlackScreenRecovery:
+    """灭屏导致的黑屏必须也走恢复重拍（run 3bb0a65e 回归）。
+
+    原实现只对 BLACK_FRAME_AMBIGUOUS 重拍，判 True_Black_Screen 就直接定性、
+    不做任何补救。而实测最常见的黑屏恰恰是 True_Black_Screen：挂测设备
+    screen_off_timeout=15s、AI 单步 30~150s，用例执行途中息屏。那一轮 61 张全黑图
+    recaptured 全是 false，黑图被原样喂给视觉裁判、判否、归成业务失败拦住研发 MR。
+    """
+
+    def test_screen_off_black_still_triggers_recapture(self):
+        """灭屏黑屏必须重拍 —— 调用方的 recapture 会先唤醒解锁再抓。"""
+        calls = []
+
+        def _recapture():
+            calls.append(1)
+            return _png((0, 0, 0))
+
+        d = ScreenshotDiagnostics(recapture=_recapture)
+        r = d.analyze(_png((0, 0, 0)), screen_on=False, interactive=False)
+
+        assert r.classification == TRUE_BLACK_SCREEN
+        assert calls, "灭屏黑屏也必须重拍，否则设备永远留在黑屏上"
+        assert r.recaptured is True
+        assert r.needs_manual_analysis is True
+
+    def test_screen_off_black_recovered_clears_manual_flag(self):
+        """唤醒后重拍变亮 → 恢复成功，不标人工复核（步骤不该判 ERROR）。"""
+        d = ScreenshotDiagnostics(recapture=lambda: _png((200, 200, 200)))
+        r = d.analyze(_png((0, 0, 0)), screen_on=False, interactive=False)
+
+        assert r.classification == TRUE_BLACK_SCREEN
+        assert r.recaptured is True
+        assert r.needs_manual_analysis is False
+
+    def test_no_recapture_callback_keeps_old_behaviour(self):
+        """没注入 recapture：保持只读诊断，不报人工复核（兼容旧调用）。"""
+        d = ScreenshotDiagnostics()
+        r = d.analyze(_png((0, 0, 0)), screen_on=False, interactive=False)
+
+        assert r.recaptured is False
+        assert r.needs_manual_analysis is False
+
+
+class TestLazyDeviceState:
+    """device_state 惰性读取：只在近黑时才付出 dumpsys 的代价。"""
+
+    def test_not_called_for_bright_frame(self):
+        """正常亮图不该触发 dumpsys —— 否则每步都多两次重量级 dump。"""
+        calls = []
+
+        def _state():
+            calls.append(1)
+            return True, True
+
+        d = ScreenshotDiagnostics()
+        r = d.analyze(_png((200, 200, 200)), device_state=_state)
+
+        assert r.classification == OK
+        assert calls == [], "非黑帧不该读设备状态"
+
+    def test_called_for_black_frame_and_recorded(self):
+        """近黑帧：实时读一次状态，并把结果记进诊断结果。"""
+        d = ScreenshotDiagnostics()
+        r = d.analyze(_png((0, 0, 0)), device_state=lambda: (True, True))
+
+        # 实时读到"亮屏且可交互" → 属于歧义黑屏（截图链路/合成层问题），不是灭屏
+        assert r.classification == BLACK_FRAME_AMBIGUOUS
+        assert r.screen_on is True
+        assert r.interactive is True
+
+    def test_live_state_reveals_mid_case_sleep(self):
+        """实时状态能暴露"执行途中息屏"——用套件开场快照则会被盖掉。
+
+        原实现拿 readiness 开场值（那轮实测 screen_on=None / interactive=True，
+        一个套件所有截图共用），于是第 20 分钟才息屏的截图也显示"开场是醒着的"。
+        """
+        d = ScreenshotDiagnostics()
+        r = d.analyze(_png((0, 0, 0)), device_state=lambda: (False, False))
+
+        assert r.classification == TRUE_BLACK_SCREEN
+        assert r.screen_on is False
+        assert r.interactive is False
+
+    def test_state_read_failure_degrades_to_unknown(self):
+        """状态读取抛异常：按未知处理，不让诊断整体失败。"""
+        def _boom():
+            raise RuntimeError("adb offline")
+
+        d = ScreenshotDiagnostics()
+        r = d.analyze(_png((0, 0, 0)), device_state=_boom)
+
+        assert r.classification == TRUE_BLACK_SCREEN  # 未知按"没醒着"保守处理
+        assert r.needs_manual_analysis is False       # 无 recapture 回调

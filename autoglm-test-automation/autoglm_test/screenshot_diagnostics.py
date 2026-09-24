@@ -103,8 +103,27 @@ class ScreenshotDiagnostics:
         screen_on: bool | None = None,
         interactive: bool | None = None,
         capture_error: BaseException | str | None = None,
+        device_state: Callable[[], tuple[bool | None, bool | None]] | None = None,
     ) -> ScreenshotDiagnosis:
-        """分析一张截图并返回诊断结果。"""
+        """分析一张截图并返回诊断结果。
+
+        Args:
+            png_bytes: 截图字节。
+            screen_on / interactive: 设备亮屏与可交互状态。**传 None 比传陈旧值更安全**
+                —— 见 ``device_state``。
+            capture_error: 截图环节的异常（有值直接判链路异常）。
+            device_state: 惰性状态读取回调 ``() -> (screen_on, interactive)``，
+                **只在判定为近黑时才调用**。
+
+                为什么要惰性而不是让调用方先读好：实时读状态要跑
+                ``dumpsys power`` + ``dumpsys display``（实测各 100~165 KB），
+                每张截图都读会给每一步加两次重量级 dump；而近黑帧是少数。
+                为什么不能沿用套件开场的快照：``runner._diagnose_shot`` 原先就是
+                拿 ``_device_readiness_result`` 的开场值，一整个套件所有截图共用
+                同一组 screen_on/interactive —— 套件跑 30 分钟，开场那一刻的
+                亮屏状态对第 20 分钟的截图毫无参考价值，反而会把"执行途中息屏"
+                这个真相盖掉（实测那轮 interactive 恒为 True）。
+        """
         if capture_error is not None:
             return self._link_error("adb_capture", _type_name(capture_error),
                                         len(png_bytes) if png_bytes else 0, screen_on, interactive)
@@ -124,18 +143,41 @@ class ScreenshotDiagnostics:
         if unchanged_after_action:
             diag.events.append(UNCHANGED_FRAME_AFTER_ACTION)
         if _is_near_black(metrics):
+            # 近黑才去实时读设备状态（dumpsys 很贵，非黑帧是绝大多数）
+            if device_state is not None:
+                try:
+                    screen_on, interactive = device_state()
+                except Exception as exc:  # noqa: BLE001 — 读不到就按未知处理
+                    logger.warning("读取设备亮屏状态失败: %s", type(exc).__name__)
+                else:
+                    diag.screen_on = screen_on
+                    diag.interactive = interactive
             device_awake = (screen_on is True) and (interactive is True)
             if not device_awake:
+                # 设备没醒着 → 黑屏是"屏幕真的灭了"，不是抓帧问题。
+                # **仍然要重拍**：调用方的 recapture 回调会先唤醒解锁再抓
+                # （见 runner._recover_black_screen），这是唯一能把设备从
+                # "执行途中息屏"里救回来的路径。原先这里直接定性、不重拍，
+                # 结果 run 3bb0a65e 的 61 张全黑图 recaptured 全是 false，
+                # 黑图被原样喂给视觉裁判、以 confidence=1.0 判否、归成业务失败。
                 diag.classification = TRUE_BLACK_SCREEN
             else:
                 diag.classification = BLACK_FRAME_AMBIGUOUS
-                self._maybe_recapture(diag, screen_on, interactive)
+            self._maybe_recapture(diag, screen_on, interactive)
         return diag
 
     def _maybe_recapture(
         self, diag: ScreenshotDiagnosis, screen_on: bool | None, interactive: bool | None
     ) -> None:
-        """BLACK_FRAME_AMBIGUOUS：触发一次重新截图，仍近黑则 needs_manual_analysis=True。"""
+        """近黑帧：触发一次重新截图，仍近黑则 needs_manual_analysis=True。
+
+        对 TRUE_BLACK_SCREEN 与 BLACK_FRAME_AMBIGUOUS **都做**：
+        前者意味着屏幕真的灭了，而调用方注入的 recapture 会先唤醒解锁再抓
+        —— 那正是要恢复的场景，跳过它等于放着设备躺在黑屏上继续跑完整条用例。
+
+        ``needs_manual_analysis=True`` 是"恢复也没救回来"的标记，
+        runner 据此把该步判 ERROR（platform_failure），不把黑图交给视觉裁判。
+        """
         if self._recapture is None:
             return
         try:

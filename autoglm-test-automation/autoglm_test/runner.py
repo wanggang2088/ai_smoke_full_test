@@ -280,6 +280,47 @@ _EDIT_MODE_DUMP_REMOTE = "/sdcard/_edit_mode_dump.xml"
 
 _ADB_DISMISS_POPUP_KEYS = {"dismiss_popups", "dismiss_popup", "clear_popups"}
 
+# 用例前归位时**不强杀**的前台应用（按包名子串匹配，全小写比对）。
+#
+# 背景（2026-09-23 run 3bb0a65e，Launcher 套件连废 5 条用例）：
+# `SF-202608-310477-01`（a-z 抽屉搜索）在视觉兜底阶段误点启动了 Mobile Legends，
+# 之后 5 分钟、5 条用例的截图全是游戏画面（带 GameSpace 性能浮层）。
+# 期间归位反复发 `@adb:home` 都没能退出 —— 全屏游戏常用 immersive + 拦截 HOME 键，
+# 光按 home 是按不掉的。用例 270809/826163/622605/310478 的 `@adb:edit_mode`
+# 全在游戏界面上执行，裁判理由是"底部显示对话气泡 Follow my move. Let's set off!"。
+#
+# 所以归位要能 `am force-stop` 掉前台的残留应用。白名单只保留**杀了会破坏归位本身**的：
+#   - launcher/桌面：杀了就没有桌面可归
+#   - systemui：状态栏/导航栏会短暂消失，后续手势与截图都受影响
+#   - android / 空包名：系统本身，不是"某个 app 占着前台"
+#   - 输入法：杀了会影响后续所有 @adb:text 与文字输入用例
+# **Settings 刻意不在白名单里**：归位时停在设置页是上一条用例的残留
+# （实测 SF-202608-606686-01 就因为起点是 Settings 而判否），该清掉；
+# 下一条用例需要它时会自己 `am start`。
+_HOME_RESET_KEEP_ALIVE_HINTS = (
+    "launcher",
+    "systemui",
+    "inputmethod",
+    "adbkeyboard",
+    "keyboard",
+    "ime",
+)
+
+# mCurrentFocus 指向通知栏/快捷设置面板时的窗口名（没有包名，force-stop 无从下手）。
+#
+# 实测这是 keyguard 显示中的典型表现：run 3bb0a65e 里 app-recent 的 15 条用例
+# 全部死在 setup，`am start` 之后 `mCurrentFocus=Window{c7b00b1 u0 NotificationShade}`
+# —— 焦点被它占着，目标 Activity 的焦点断言永远不成立。归位时用
+# `cmd statusbar collapse` 收起即可。
+_NOTIFICATION_SHADE_WINDOW_HINTS = ("notificationshade", "statusbar", "shadewindow")
+
+# 「截图黑屏且唤醒解锁后仍黑」的步骤错误消息前缀。
+#
+# 这是**跨包契约**：插件 fangzhou_smoke_plugin.failure_classifier 靠它把该步归成
+# platform_failure/black_screen（owner=lab），改动必须两边同步，否则黑屏会退回
+# REASON_FRAMEWORK_ERROR 兜底、责任人指向模块研发 —— 而这明明是设备环境问题。
+BLACK_SCREEN_UNRECOVERED_PREFIX = "BLACK_SCREEN_UNRECOVERED:"
+
 # 坐标落点校验（replay_anchor）用的 dump 落地路径。与弹窗清理分开用不同文件名，
 # 避免两者在同一步里交叉覆盖读到半截 XML。
 _ANCHOR_DUMP_REMOTE = "/sdcard/_anchor_dump.xml"
@@ -539,6 +580,30 @@ def _env_int(name: str, default: int) -> int:
     return val
 
 
+def _describe_black_screen_failure(diagnosis: dict[str, Any]) -> str:
+    """拼「黑屏未恢复」的步骤错误消息。
+
+    把判定依据一起写进去（亮度、亮屏/可交互状态、连续相同帧数）：只说"黑屏"的话，
+    看报告的人分不清是**屏幕真灭了**（screen_on=False，八成是 screen_off_timeout
+    被改小）、还是**亮着但 screencap 抓不到画面**（screen_on=True，那是截图链路
+    或 HWC 的问题）—— 这两者的处理方式完全不同。
+    """
+    screen_on = diagnosis.get("screen_on")
+    interactive = diagnosis.get("interactive")
+    if screen_on is False:
+        cause = "屏幕已熄灭（唤醒未生效）"
+    elif screen_on is True:
+        cause = "屏幕亮着但截图仍全黑（疑似截图链路/合成层问题）"
+    else:
+        cause = "屏幕状态未知"
+    return (
+        f"{BLACK_SCREEN_UNRECOVERED_PREFIX} 截图全黑且唤醒解锁后重拍仍全黑，{cause}；"
+        f"本步未取得有效验证（avg_luma={diagnosis.get('avg_luma')}, "
+        f"screen_on={screen_on}, interactive={interactive}, "
+        f"连续相同帧={diagnosis.get('consecutive_identical_frames')}）"
+    )
+
+
 def _env_bool(name: str, default: bool) -> bool:
     """读取环境变量并解析为布尔。空/未设置回退默认；0/false/no/off 为 False。"""
     raw = os.environ.get(name)
@@ -604,7 +669,15 @@ class TestRunner:
         # 截图质量诊断（需求 16）
         self.screenshot_diagnostics = screenshot_diagnostics
         if self.screenshot_diagnostics is None and config.screenshot_diagnostics_enabled:
-            self.screenshot_diagnostics = ScreenshotDiagnostics()
+            # 注入「唤醒解锁后重拍」回调：诊断器判近黑时会调它。
+            # 不注入的话 _maybe_recapture 直接 return，黑屏永远得不到恢复
+            # （run 3bb0a65e 就是这样，61 张全黑图 recaptured 全是 false）。
+            self.screenshot_diagnostics = ScreenshotDiagnostics(
+                recapture=self._recapture_after_wake
+            )
+        # 最近一次黑屏恢复截图（供步骤把它的路径也记进 screenshots）。
+        # 每步开始前清空，避免上一步的恢复图被误记到本步。
+        self._last_recovery_shot: Any | None = None
         # PhoneAgent 可观测性遥测（需求 17.10-17.12, 18）
         self.telemetry = telemetry or AgentTelemetry()
         # 诊断产物 NAS 同步回调（需求 19.6，可选）
@@ -951,12 +1024,38 @@ class TestRunner:
             # 4. 执行后截图
             if step.screenshot_after and self.screenshot_manager:
                 try:
+                    self._last_recovery_shot = None
                     shot = self.screenshot_manager.capture(f"after_{step.action[:20]}")
                     screenshots.append(shot.path)
                     # 需求 16：对执行后截图做质量诊断（黑屏/链路异常/连续相同帧）。
-                    #          只读诊断，不改变步骤成败判定，结果附到 StepResult 供报告下钻。
                     if self.screenshot_diagnostics is not None:
                         screenshot_diagnosis = self._diagnose_shot(shot)
+                        # 诊断判近黑时会回调 _recapture_after_wake（唤醒解锁 + 重拍），
+                        # 恢复图也记进 screenshots，报告里才看得出发生过恢复。
+                        if self._last_recovery_shot is not None:
+                            screenshots.append(self._last_recovery_shot.path)
+                            self._last_recovery_shot = None
+                        # 黑屏恢复失败 → 判 ERROR，不把黑图交给视觉裁判。
+                        #
+                        # 为什么必须在这里拦（run 3bb0a65e 的核心教训）：裁判看黑图会
+                        # 一本正经地答"当前屏幕为纯黑色，无搜索输入框"并给 confidence=1.0，
+                        # 插件 failure_classifier 见 FAILED + 高置信度就判 business_failed
+                        # → 拦住研发 MR。那一轮 40 条非通过用例里 33 条是这种假失败。
+                        # 记 ERROR 则归 platform_failure：不拦门禁、计入"未有效验证"，
+                        # 由有效验证率告警推动修环境 —— 这才是这类问题的正确出口。
+                        if (
+                            status == StepStatus.PASSED
+                            and screenshot_diagnosis
+                            and screenshot_diagnosis.get("needs_manual_analysis")
+                        ):
+                            status = StepStatus.ERROR
+                            error_message = _describe_black_screen_failure(
+                                screenshot_diagnosis
+                            )
+                            logger.warning(
+                                "黑屏恢复失败，步骤判 ERROR（platform_failure）: %s",
+                                error_message,
+                            )
                 except Exception as exc:
                     logger.warning("执行后截图失败: %s", exc)
 
@@ -1174,22 +1273,86 @@ class TestRunner:
         return None
 
     def _diagnose_shot(self, shot: Any) -> dict[str, Any] | None:
-        """对一张截图做质量诊断（需求 16）。异常降级为 None，绝不影响步骤成败。"""
+        """对一张截图做质量诊断（需求 16）。异常降级为 None，绝不影响步骤成败。
+
+        **不再把套件开场的 readiness 快照当实时状态**（原实现的 bug）：
+        那份 screen_on/interactive 是 `check()` 那一刻的值，一个套件所有截图共用它。
+        套件跑 30 分钟，开场的亮屏状态对第 20 分钟的截图没有参考价值 —— run 3bb0a65e
+        里 interactive 恒为 True、screen_on 恒为 None，恰好把"执行途中息屏"盖掉。
+        改成传 `device_state` 惰性回调：只有判定近黑时才实时读一次 dumpsys。
+        """
         try:
             import base64
 
             png = base64.b64decode(shot.base64_content) if shot.base64_content else b""
-            screen_on = interactive = None
-            if self._device_readiness_result is not None:
-                screen_on = getattr(self._device_readiness_result, "screen_on", None)
-                interactive = getattr(self._device_readiness_result, "interactive", None)
             diag = self.screenshot_diagnostics.analyze(
-                png, screen_on=screen_on, interactive=interactive
+                png, device_state=self._read_device_screen_state
             )
             return diag.to_dict()
         except Exception as exc:  # noqa: BLE001
             logger.warning("截图质量诊断失败: %s", type(exc).__name__)
             return None
+
+    def _read_device_screen_state(self) -> tuple[bool | None, bool | None]:
+        """实时读 (screen_on, interactive)。读不到的那一路返回 None。
+
+        只在截图判定近黑时被调用（见 ScreenshotDiagnostics.analyze 的 device_state），
+        所以这里可以用重量级 dump 换准确度。
+
+        亮屏走 `dumpsys display` 的 mScreenState、可交互走 `dumpsys power` 的
+        mWakefulness —— 实测本项目设备的 dumpsys power 里**没有**任何亮屏字段
+        （`Display Power:` 后面是对象地址），只翻 power 会恒返回未知。
+        只有 mScreenState=ON 算亮屏：DOZE（AOD）下 screencap 同样近黑。
+        """
+        screen_on: bool | None = None
+        interactive: bool | None = None
+        try:
+            out = self._adb_run(
+                ["shell", "dumpsys display | grep -m 1 mScreenState; true"],
+                15, "@adb:check_screen(黑屏诊断)",
+            )
+            m = re.search(r"mScreenState=(\w+)", out or "")
+            if m:
+                screen_on = m.group(1).upper() == "ON"
+        except Exception as exc:  # noqa: BLE001 — 读不到就按未知，不猜
+            logger.debug("读取 mScreenState 失败: %s", type(exc).__name__)
+        try:
+            out = self._adb_run(
+                ["shell", "dumpsys power | grep -m 1 mWakefulness=; true"],
+                15, "@adb:check_wakefulness(黑屏诊断)",
+            )
+            m = re.search(r"mWakefulness=(\w+)", out or "")
+            if m:
+                interactive = m.group(1).lower() == "awake"
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("读取 mWakefulness 失败: %s", type(exc).__name__)
+        return screen_on, interactive
+
+    def _recapture_after_wake(self) -> bytes:
+        """黑屏恢复：先唤醒解锁，再重拍一张，返回新截图的 PNG 字节。
+
+        由 ScreenshotDiagnostics 在判定近黑时回调。做三件事：
+
+        1. **唤醒解锁**（`_wake_and_unlock`）—— 这是恢复动作的核心。原先诊断器只是
+           "再抓一张"，可是屏幕灭着的时候再抓一百张也还是黑的。用例执行途中息屏
+           （screen_off_timeout=15s vs AI 单步 30~150s）必须靠 WAKEUP 才能救回来。
+        2. **走 screenshot_manager.capture() 而不是自己调 screencap** —— capture()
+           会更新 manager 的 `_latest`，于是后续视觉断言（步骤 5 用 `get_latest()`）
+           自动拿到恢复后的新图。自己抓的话断言还是看那张黑图，恢复就白做了。
+        3. 把新截图存进 `_last_recovery_shot`，让步骤把它的路径也记进 screenshots，
+           报告里能看到"黑屏 → 恢复后"这一对，不然下钻只有一张黑图、看不出发生过恢复。
+
+        异常一律上抛给 `_maybe_recapture`（它已 try 住并只记日志）：恢复失败时
+        诊断保持"近黑未恢复"，由步骤判 ERROR，比静默返回空字节更清楚。
+        """
+        self._wake_and_unlock()
+        if self.screenshot_manager is None:
+            return b""
+        shot = self.screenshot_manager.capture("black_screen_recovery")
+        self._last_recovery_shot = shot
+        import base64
+
+        return base64.b64decode(shot.base64_content) if shot.base64_content else b""
 
     def _precheck_idempotent(
         self, step: TestStep
@@ -2255,6 +2418,22 @@ class TestRunner:
         except Exception as exc:  # noqa: BLE001
             logger.warning("用例前归位（唤醒解锁）失败: %s", exc)
 
+        # 收起通知栏/快捷设置：展开的 shade 会占住 mCurrentFocus，让后续
+        # `am start` + 焦点断言永远不成立（实测 app-recent 15 条全死在这里）。
+        # 幂等，没展开时也无副作用，所以无条件做。
+        try:
+            self._collapse_status_bar(timeout)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("用例前归位（收起通知栏）失败: %s", exc)
+
+        # 清掉前台残留应用：@adb:home 按不掉全屏游戏/immersive 应用，
+        # 必须 force-stop（见 _HOME_RESET_KEEP_ALIVE_HINTS 的背景说明）。
+        # 放在 home **之前**：先把占前台的 app 杀掉，再按 home 才能真正落到桌面。
+        try:
+            self._force_stop_foreground_app(timeout)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("用例前归位（清前台残留应用）失败: %s", exc)
+
         if not skip_home:
             try:
                 self._adb_run(
@@ -2268,6 +2447,82 @@ class TestRunner:
             self._dismiss_popups(timeout, "@adb:dismiss_popups(用例前归位)")
         except Exception as exc:  # noqa: BLE001
             logger.warning("用例前归位（清弹窗）失败: %s", exc)
+
+    def _collapse_status_bar(self, timeout: int = 15) -> None:
+        """收起通知栏 / 快捷设置面板。幂等，未展开时无副作用。
+
+        为什么归位必须做这一步（run 3bb0a65e 实测）：展开的 shade 会占住
+        `mCurrentFocus`，于是用例 setup 里 `am start` 拉起目标 Activity 后，
+        `dumpsys window | grep mCurrentFocus` 读到的仍是 `NotificationShade`,
+        焦点断言永远不成立。app-recent 的 15 条用例就这样全部死在 setup、
+        一条都没跑到 Recent 的真实验证。
+
+        `cmd statusbar collapse` 在部分机型不可用，失败一律忽略：
+        归位是尽力而为，不该因为收不起通知栏就让用例判错。
+        """
+        self._adb_run(
+            ["shell", "cmd statusbar collapse 2>/dev/null; true"],
+            timeout, "@adb:collapse_status_bar(用例前归位)",
+        )
+
+    def _read_foreground_package(self, timeout: int = 15) -> str:
+        """读当前前台窗口的包名。读不到 / 不是应用窗口时返回空串。
+
+        用 `mCurrentFocus` 而不是 `dumpsys activity activities` 的 ResumedActivity：
+        要判断的是"谁盖在最上面"，全屏游戏和 immersive 应用正是靠焦点窗口体现的。
+
+        两种取不到包名的情况都返回空串（调用方据此不做 force-stop）：
+          - `mCurrentFocus=null`（无焦点窗口）
+          - `mCurrentFocus=Window{... NotificationShade}` —— 系统窗口没有包名，
+            它由 `_collapse_status_bar` 负责，force-stop 无从下手。
+        """
+        out = self._adb_run(
+            ["shell", "dumpsys window | grep -m 1 mCurrentFocus; true"],
+            timeout, "@adb:read_foreground(用例前归位)",
+        )
+        text = (out or "").strip()
+        if not text or "null" in text:
+            return ""
+        low = text.lower()
+        if any(hint in low for hint in _NOTIFICATION_SHADE_WINDOW_HINTS):
+            # 系统窗口没有包名，交给 _collapse_status_bar 处理。
+            # 显式判掉而不是靠"正则匹配不到"落空：这一路是 app-recent 15 条失败的
+            # 直接表现，日志里点明它才能一眼看出归位遇到的是 shade 而不是没读到。
+            logger.debug("前台是通知栏/快捷设置面板，跳过 force-stop: %s", text[:120])
+            return ""
+        # 形如: mCurrentFocus=Window{56df3a4 u0 com.transsion.launcher3/com.android...QuickstepLauncher}
+        match = re.search(r"mCurrentFocus=Window\{[^}]*?\s([A-Za-z][\w.]*)/", text)
+        if match:
+            return match.group(1)
+        return ""
+
+    def _force_stop_foreground_app(self, timeout: int = 15) -> str:
+        """前台是非白名单应用时 force-stop 它，返回被杀的包名（没杀返回空串）。
+
+        为什么归位光按 home 不够（run 3bb0a65e，Launcher 套件连废 5 条用例）：
+        AI 在 a-z 抽屉页视觉兜底时误点启动了 Mobile Legends，之后 5 分钟、5 条用例
+        的截图全是游戏画面。期间每条用例归位都发了 `@adb:home`，一次都没退出去 ——
+        全屏游戏用 immersive 模式并拦截 HOME 键，按键按不掉它。
+
+        白名单 `_HOME_RESET_KEEP_ALIVE_HINTS` 只保留"杀了会破坏归位本身"的进程
+        （桌面/SystemUI/输入法），其余一律清掉：归位的语义就是"回到干净桌面"，
+        此刻前台还有别的 app 就是上一条用例的残留。
+
+        返回值供单测与日志用；异常上抛给 `_reset_to_home`（它已 try 住只记日志）。
+        """
+        package = self._read_foreground_package(timeout)
+        if not package:
+            return ""
+        low = package.lower()
+        if any(hint in low for hint in _HOME_RESET_KEEP_ALIVE_HINTS):
+            return ""
+        self._adb_run(
+            ["shell", "am", "force-stop", package],
+            timeout, f"@adb:force-stop {package}(用例前归位)",
+        )
+        logger.info("用例前归位：清掉前台残留应用 %s", package)
+        time.sleep(0.5)  # 等进程退出，避免紧接着的 home 又落回它的界面
+        return package
 
     def _wake_and_unlock(self, timeout: int = 15) -> None:
         """确保屏幕亮起且已解锁（无密码锁屏场景）。

@@ -259,17 +259,49 @@ _ADB_KEYEVENT_MAP = {
 #   3. "以后再说/暂不" —— 延后型关闭
 # **刻意不含 "Next" / "下一步" / "继续"**：那是翻页而非关闭，点了会走进更多引导页。
 # 也刻意不含 "允许/Allow"：权限弹窗不该被自动点掉（可能授出不该给的权限）。
+# **刻意不含 "Allow" / "允许"**：那是运行时权限弹窗，自动点会授出不该给的权限。
+# 但**条款同意类要收**（见 _MODAL_DISMISS_TEXTS_STRICT 的说明）：
+# 它是"接受使用条款"而不是"授出系统权限"，不点则该功能完全不可用。
 _POPUP_DISMISS_TEXTS = (
     # 跳过类（最安全，明确表示不看引导）
     "skip", "跳过", "跳過",
-    # 关闭类
+    # 关闭类。**刻意排在条款同意之前**：同一个条款弹窗上若同时有 × 和
+    # "Agree And Continue"（实测 Emoji Keyboard 就是），优先点 × ——
+    # 关闭弹窗不代表"用户接受了条款"，语义上比自动点同意保守得多。
+    # 只有在没有关闭入口、不同意就没法继续时才退到下面的同意按钮。
     "close", "关闭", "關閉", "×", "✕",
+    # 条款同意类（完整短语，不是裸 agree —— 见 _MODAL_DISMISS_TEXTS_STRICT）
+    "agree and continue", "agree & continue", "agree and proceed",
+    "同意并继续", "同意並繼續", "同意并使用", "同意并开始",
     # 确认知晓类
     "got it", "gotit", "知道了", "我知道了", "好的", "明白了", "ok", "确定", "確定",
     # 延后类
     "以后再说", "稍后", "暂不", "暫不", "not now", "later", "no thanks", "不用了",
     # 完成类（引导最后一页）
     "done", "finish", "完成", "开始使用", "開始使用", "start",
+)
+
+# 用例**执行途中**清理弹窗时用的收窄词表（归位时仍用全量 _POPUP_DISMISS_TEXTS）。
+#
+# 为什么必须分两级（2026-09-24 run cb1a5099 暴露的时机问题）：
+# `SF-202608-784341-01`（下滑弹出输入法）失败的原因不是弹窗文案没收录，而是
+# **归位时弹窗还不存在**。归位发生在 18:26:03（设备在桌面），而 Emoji Keyboard 的
+# "Terms and Conditions" 弹窗是 18:27:10 下滑唤起输入法时才弹出来的 ——
+# 输入法首次启动才弹条款，归位阶段压根没唤起过它。
+# 于是需要在断言判否后补一次清理，那就得在**业务界面上**扫控件。
+#
+# 而全量表在业务界面上不安全：它含 `ok` / `start` / `done` / `好的` / `完成`
+# 这类极常见的短词，全局搜索页、设置页里满屏都是可能命中的正常按钮
+# （同类误触已踩过一次：`"ok" in "facebook"` 把桌面的 Facebook 图标当成弹窗按钮点开，
+#  见 _label_matches_dismiss_keyword 的 docstring）。
+# 本表只保留**语义上只可能出现在模态弹窗里**的词：跳过 / 关闭 / 条款同意 / 知晓 / 延后。
+_MODAL_DISMISS_TEXTS_STRICT = (
+    "skip", "跳过", "跳過",
+    "close", "关闭", "關閉", "×", "✕",
+    "agree and continue", "agree & continue", "agree and proceed",
+    "同意并继续", "同意並繼續", "同意并使用", "同意并开始",
+    "got it", "gotit", "知道了", "我知道了",
+    "not now", "later", "以后再说", "稍后", "no thanks",
 )
 # 单次清理最多点几个弹窗（教程弹窗会连环出现，但也要防死循环）
 _POPUP_MAX_ROUNDS = 3
@@ -1167,6 +1199,23 @@ class TestRunner:
                 except StepTimeoutError:
                     logger.warning("视觉兜底执行超时，保持坐标点击的失败结论: %s", step.action[:40])
 
+            # 5.6 弹窗遮挡复检：视觉断言判否 → 先看是不是被模态弹窗盖住了，
+            #     清掉了就重新截图重判一次；没清掉则保持原结论、不产生额外 AI 调用。
+            if (
+                step.assertion
+                and contract.assertion_type == "visual"
+                and self.assertion_checker
+                and assert_result is not None
+                and not assert_result.passed
+            ):
+                recheck, recheck_shots = self._recheck_after_dismissing_modal(step)
+                screenshots.extend(recheck_shots)
+                if recheck is not None:
+                    assert_result = recheck
+                    status = (
+                        StepStatus.PASSED if recheck.passed else StepStatus.FAILED
+                    )
+
         except StepTimeoutError as exc:
             status = StepStatus.ERROR
             error_message = "步骤执行超时"
@@ -1381,6 +1430,87 @@ class TestRunner:
         import base64
 
         return base64.b64decode(shot.base64_content) if shot.base64_content else b""
+
+    def _recheck_after_dismissing_modal(
+        self, step: TestStep
+    ) -> tuple[AssertResult | None, list[str]]:
+        """视觉断言判否后，清掉模态弹窗再重判一次。
+
+        Returns:
+            (复检断言结果, 新增截图路径)。没清掉任何弹窗时返回 (None, [])，
+            调用方保持原失败结论。
+
+        为什么需要这道复检（2026-09-24 run cb1a5099 的实测失败）
+        ------------------------------------------------------
+        `SF-202608-784341-01`（下滑弹出输入法）：下滑进入全局搜索页后输入法被唤起，
+        Emoji Keyboard **首次启动弹出 "Terms and Conditions" 条款弹窗**
+        （按钮 `Agree And Continue` + 右上角 ×），整个盖在键盘区域上。
+        视觉裁判如实回答"屏幕下半部分显示离线提示信息，无软键盘区域及字母按键"，
+        confidence=0.90 → 判 FAILED → 归 business_failed 拦门禁。
+        而被测的输入法功能本身没有问题，只是被一个首启弹窗挡住了。
+
+        为什么不能靠 `_reset_to_home` 的弹窗清理解决：**时机对不上**。
+        归位发生在用例开始前（实测 18:26:03，设备在桌面），而条款弹窗是
+        18:27:10 唤起输入法时才出现的 —— 输入法没被唤起过就不会弹条款。
+        归位再怎么清也清不到一个还不存在的弹窗。
+
+        设计取舍
+        --------
+        1. **只在断言已经判否时触发**：通过的用例零开销，不改变既有行为。
+        2. **只有真清掉了弹窗（dismissed > 0）才重判**：没弹窗就直接返回，
+           不产生第二次 AI 调用。断言判否本来就要记失败，多花一次调用的场景
+           仅限"确实有弹窗被清掉"，代价可接受且有明确收益。
+        3. **用收窄词表** `_MODAL_DISMISS_TEXTS_STRICT` 而不是全量表：
+           此刻屏幕是业务界面而非干净桌面，全量表里的 `ok`/`start`/`done`
+           会误命中正常业务按钮（同类误触见 `_label_matches_dismiss_keyword`）。
+        4. **只做一轮**：`_dismiss_popups` 内部已能连点多个弹窗；再套一层重试
+           会让一个失败步骤的耗时不可控（该用例单步已经花了 72s）。
+
+        异常一律吞掉并返回 (None, [])：复检是补救手段，
+        它自己失败不该改变原本的失败结论，更不该把步骤带崩。
+        """
+        if self.screenshot_manager is None:
+            return None, []
+        shots: list[str] = []
+        try:
+            dismissed = self._dismiss_popups(
+                15, "@adb:dismiss_popups(断言判否后复检)",
+                texts=_MODAL_DISMISS_TEXTS_STRICT,
+            )
+        except Exception as exc:  # noqa: BLE001 — 清理失败保持原结论
+            logger.warning("断言判否后清弹窗失败: %s", exc)
+            return None, []
+        if dismissed <= 0:
+            # 没有可清的弹窗 → 原失败结论是可信的，不浪费一次 AI 调用
+            return None, []
+
+        logger.info(
+            "断言判否后清掉 %d 个模态弹窗，重新截图复检: %s",
+            dismissed, step.action[:40],
+        )
+        try:
+            shot = self.screenshot_manager.capture("after_dismiss_modal")
+            shots.append(shot.path)
+            result = self.assertion_checker.check(  # type: ignore[union-attr]
+                shot.base64_content or "", step.assertion or ""
+            )
+        except Exception as exc:  # noqa: BLE001 — 含 AssertionCheckError
+            logger.warning("清弹窗后复检断言失败，保持原结论: %s", exc)
+            return None, shots
+        # 把"发生过弹窗清理"写进结论：否则报告里看到的是一次莫名其妙的通过，
+        # 看不出中间挡过一个首启弹窗、也就不会有人去消除这个环境噪声。
+        explanation = (
+            f"[清掉 {dismissed} 个模态弹窗后复检] {result.explanation or ''}"
+        )
+        return (
+            AssertResult(
+                passed=result.passed,
+                assertion=result.assertion or step.assertion or "",
+                explanation=explanation,
+                confidence=result.confidence,
+            ),
+            shots,
+        )
 
     def _precheck_idempotent(
         self, step: TestStep
@@ -2155,7 +2285,9 @@ class TestRunner:
 
 
 
-    def _dismiss_popups(self, timeout: int, action: str) -> int:
+    def _dismiss_popups(
+        self, timeout: int, action: str, *, texts: tuple[str, ...] | None = None
+    ) -> int:
         """清掉当前界面的引导/教程弹窗，返回实际点掉的个数。
 
         刷机 + 跳 OOBE 后 Launcher 等应用仍会弹首次使用引导（实测："How can I move
@@ -2166,11 +2298,23 @@ class TestRunner:
         无弹窗（教程会连环出现）。**找不到已知关闭按钮就什么都不做** —— 不盲按 BACK，
         因为 BACK 在某些界面会退出应用、把设备带到未预期状态，比留着弹窗更糟。
 
+        Args:
+            timeout: 单条 adb 命令超时。
+            action: 日志用的动作名。
+            texts: 关闭词表。缺省用全量 `_POPUP_DISMISS_TEXTS`（归位场景，
+                此时屏幕应是干净桌面，误触风险低）；**用例执行途中必须显式传
+                `_MODAL_DISMISS_TEXTS_STRICT`** —— 业务界面上满屏正常按钮，
+                全量表里的 `ok`/`start`/`done` 会误命中。
+
+        Returns:
+            实际点掉的弹窗个数。调用方可据此判断"到底清掉了没有"
+            （断言判否后的复检要靠它决定是否值得重判一次）。
+
         全程异常吞掉：这是环境清理的尽力而为，不该因为它失败而让用例判错。
         """
         dismissed = 0
         for round_no in range(_POPUP_MAX_ROUNDS):
-            hit = self._find_dismiss_button(timeout, action)
+            hit = self._find_dismiss_button(timeout, action, texts=texts)
             if hit is None:
                 break
             x, y, label = hit
@@ -2192,12 +2336,13 @@ class TestRunner:
         return dismissed
 
     def _find_dismiss_button(
-        self, timeout: int, action: str
+        self, timeout: int, action: str, *, texts: tuple[str, ...] | None = None
     ) -> tuple[int, int, str] | None:
         """dump 控件树，找出优先级最高的"关闭弹窗"按钮中心点。
 
         返回 (x, y, 命中文案)；没有弹窗或 dump 失败返回 None。
-        按 _POPUP_DISMISS_TEXTS 的顺序取优先级（Skip 优先于 OK，绝不匹配 Next）。
+        按词表顺序取优先级（Skip 优先于 OK，绝不匹配 Next）。
+        `texts` 缺省全量 `_POPUP_DISMISS_TEXTS`；执行途中应传收窄表。
         """
         try:
             xml = self._adb_run(
@@ -2217,7 +2362,7 @@ class TestRunner:
             return None
 
         # 按关闭词优先级找：外层循环走关键词，保证 Skip 比 OK 先被选中
-        for keyword in _POPUP_DISMISS_TEXTS:
+        for keyword in (texts or _POPUP_DISMISS_TEXTS):
             for label, (x1, y1, x2, y2) in nodes:
                 if self._label_matches_dismiss_keyword(label, keyword):
                     return (x1 + x2) // 2, (y1 + y2) // 2, label

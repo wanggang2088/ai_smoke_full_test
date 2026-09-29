@@ -1087,6 +1087,7 @@ def _make_suite(
     setup=None,
     teardown=None,
     name="测试套件",
+    precondition=None,
 ) -> TestSuite:
     """创建一个 TestSuite 实例。"""
     if cases is None:
@@ -1097,6 +1098,7 @@ def _make_suite(
     return TestSuite(
         name=name,
         cases=cases,
+        precondition=precondition or [],
         setup=setup or [],
         teardown=teardown or [],
     )

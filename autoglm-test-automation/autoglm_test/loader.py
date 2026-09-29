@@ -198,6 +198,9 @@ class TestCaseLoader:
             raise SuiteLoadError("套件缺少 'name' 字段")
 
         description = suite_info.get("description", "")
+        # 套件级适用性门：与 case 级 precondition 语义对称，失败不归环境问题
+        # （见 models.TestSuite.precondition）。缺省为空 → 行为与既有完全一致。
+        suite_precondition = self._parse_steps(suite_info.get("precondition", []))
         suite_setup = self._parse_steps(suite_info.get("setup", []))
         suite_teardown = self._parse_steps(suite_info.get("teardown", []))
 
@@ -211,6 +214,7 @@ class TestCaseLoader:
             name=name,
             cases=cases,
             description=description,
+            precondition=suite_precondition,
             setup=suite_setup,
             teardown=suite_teardown,
         )

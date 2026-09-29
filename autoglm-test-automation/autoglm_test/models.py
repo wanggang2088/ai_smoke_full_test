@@ -174,6 +174,22 @@ class TestSuite:
     name: str
     cases: list[TestCase]
     description: str = ""
+    # ---- 套件级适用性门（可选，缺省为空时行为与既有完全一致）----
+    # 判"这整套用例在当前设备上**该不该跑**"，与 TestCase.precondition 语义对称：
+    #   precondition 失败 → 全部用例 SKIPPED，skip_reason **不带** `DEVICE_NOT_READY:` 前缀
+    #                       → 插件侧归成正常跳过（不计入"未有效验证"）
+    #   setup        失败 → 全部用例 SKIPPED，skip_reason **带** `DEVICE_NOT_READY:` 前缀
+    #                       → 插件侧归成 platform_failure（环境问题、需人看设备）
+    #
+    # **为什么必须分开**（2026-09-28 实测教训）：TranSettings 套件把"首选语言必须是英文"
+    # 写在 setup 里，挂测机是 en-US 而门槛锁了 en-rGB，12 条全被判死，skip_reason 是
+    # `DEVICE_NOT_READY: 套件 setup 失败` → 看板上归成环境问题、计入未有效验证。
+    # 可设备是好的（同份诊断 ready=True / DEVICE_READY），只是这套用例不适用于该机器。
+    # 归错因的代价是：真正的设备问题被这类"不适用"淹没，而"套件为什么没跑"要翻日志才知道。
+    #
+    # 用法：把只读的适用性判断（语言/市场/形态/机型能力）放这里，
+    # setup 只留真正会改变设备状态的环境准备（回桌面、拉起被测应用）。
+    precondition: list[TestStep] = field(default_factory=list)
     setup: list[TestStep] = field(default_factory=list)
     teardown: list[TestStep] = field(default_factory=list)
 

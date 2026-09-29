@@ -460,6 +460,11 @@ _ADB_OOBE_RESTORE_COMMANDS = (
 _SKIP_REASON_DEVICE_NOT_READY_PREFIX = "DEVICE_NOT_READY:"
 _SKIP_REASON_DEVICE_LOST = "DEVICE_NOT_READY: 设备执行中掉线且重连失败，剩余用例未执行"
 _SKIP_REASON_SUITE_SETUP_FAILED = "DEVICE_NOT_READY: 套件 setup 失败，本套件用例未执行"
+# 套件级适用性门（suite.precondition）不成立 → 整套不适用于当前设备。
+# **刻意不带 `DEVICE_NOT_READY:` 前缀**：设备本身是好的，只是这套用例不该在它上面跑，
+# 归成环境问题会计入"未有效验证"、把真正的设备故障淹掉（见 models.TestSuite.precondition）。
+# 文案与 case 级 `_run_precondition` 保持同一套说法，便于报告里对照。
+_SKIP_REASON_SUITE_PRECONDITION_PREFIX = "套件前置条件不满足"
 _SKIP_REASON_RUN_STOPPED = "执行被主动停止，剩余用例未执行"
 
 
@@ -3633,6 +3638,7 @@ class TestRunner:
 
         case_results: list[CaseResult] = []
         suite_setup_failed = False
+        suite_precondition_skip_reason: str | None = None
 
         # 2.5 设备就绪预检（需求 15）：未就绪 → **先尝试恢复**，恢复后仍未就绪才
         #     把全部用例标记 SKIPPED、不执行 setup。
@@ -3717,18 +3723,51 @@ class TestRunner:
                 spd_gate_results[case_indices[id(case)]] = spd_result
 
         try:
+            # 3.5 套件级适用性门（suite.precondition）：判"这整套在当前设备上该不该跑"。
+            #     放在 setup **之前** —— 整套都不适用时，回桌面/拉起应用这些准备动作
+            #     没必要做，也不该留下 UI 副作用（与 case 级 precondition 同一原则）。
+            #     与 setup 的唯一区别是失败语义：这里不归环境问题，见
+            #     models.TestSuite.precondition 与 _SKIP_REASON_SUITE_PRECONDITION_PREFIX。
+            for index, step in enumerate(suite.precondition if executable_cases else [],
+                                         start=1):
+                result = self._execute_step(step)
+                if result.status != StepStatus.PASSED:
+                    suite_precondition_skip_reason = (
+                        f"{_SKIP_REASON_SUITE_PRECONDITION_PREFIX}"
+                        f"（第 {index}/{len(suite.precondition)} 条）: {step.action}"
+                    )
+                    if result.error_message:
+                        suite_precondition_skip_reason += f" —— {result.error_message}"
+                    logger.info(
+                        "套件 %s 整套跳过：%s", suite.name, suite_precondition_skip_reason
+                    )
+                    break
+            if suite.precondition and suite_precondition_skip_reason is None and executable_cases:
+                logger.info(
+                    "套件 %s 的前置门全部成立（%d 条）", suite.name, len(suite.precondition)
+                )
+
             # 4. 执行套件级 setup。没有任何可执行用例时不执行 setup，避免 SPD 全量
             #    skip/query error 场景仍产生 UI 副作用；套件 teardown 仍按原约定执行。
-            for step in suite.setup if executable_cases else []:
+            #    套件前置门已判不适用时同样跳过 setup。
+            skip_setup = suite_precondition_skip_reason is not None or not executable_cases
+            for step in [] if skip_setup else suite.setup:
                 result = self._execute_step(step)
                 if result.status != StepStatus.PASSED:
                     suite_setup_failed = True
                     break
 
             # 5. 执行用例
-            if suite_setup_failed:
-                # setup 失败 → 未预先判定的用例标记为 SKIPPED；SPD 门控已有明确结果的
-                # 用例保留其原始 SKIPPED/ERROR，不被套件 setup 结果覆盖。
+            if suite_precondition_skip_reason is not None or suite_setup_failed:
+                # 整套未执行 → 未预先判定的用例标记为 SKIPPED；SPD 门控已有明确结果的
+                # 用例保留其原始 SKIPPED/ERROR，不被套件级结果覆盖。
+                # 两种原因的 skip_reason 不同：precondition=不适用（正常跳过），
+                # setup=环境准备失败（带 DEVICE_NOT_READY 前缀，归 platform_failure）。
+                suite_skip_reason = (
+                    suite_precondition_skip_reason
+                    if suite_precondition_skip_reason is not None
+                    else _SKIP_REASON_SUITE_SETUP_FAILED
+                )
                 for case in cases:
                     precomputed = spd_gate_results.get(case_indices[id(case)])
                     case_results.append(precomputed or CaseResult(
@@ -3736,7 +3775,7 @@ class TestRunner:
                         status=CaseStatus.SKIPPED,
                         step_results=[],
                         duration=0.0,
-                        skip_reason=_SKIP_REASON_SUITE_SETUP_FAILED,
+                        skip_reason=suite_skip_reason,
                     ))
             else:
                 stopped = False

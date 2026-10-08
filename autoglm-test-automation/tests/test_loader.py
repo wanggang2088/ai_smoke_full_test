@@ -723,3 +723,61 @@ class TestDefaultSetupHome:
         """补出来的 setup 不能让既有校验报错。"""
         suite = loader.load_suite(self._write(tmp_path, {}))
         assert loader.validate_suite(suite) == []
+
+
+class TestOwnershipAndTraceFields:
+    """责任田 / 特性编码的透传（纯元信息，不参与执行）。
+
+    **为什么要有这组单测**：这两个字段曾经被 loader 直接丢掉，于是缺陷自动提单插件的
+    「按责任田定特性树兜底节点」那一层实际是死的 —— 责任田恒为空 → 每条用例只能记
+    pending → **一张缺陷单也提不出来**，而且没有任何报错。
+    """
+
+    def _load_one(self, loader, tmp_path, extra: dict):
+        raw = {
+            "suite": {"name": "s"},
+            "cases": [{
+                "id": "SF-202508-000073-01", "name": "桌面下滑进入搜索",
+                "module": "app-launcher",
+                "steps": [{"action": "下滑", "assertion": "出现搜索框"}],
+                **extra,
+            }],
+        }
+        path = tmp_path / "own.yaml"
+        path.write_text(yaml.dump(raw, allow_unicode=True), encoding="utf-8")
+        return loader.load_suite(str(path)).cases[0]
+
+    def test_fields_are_passed_through(self, loader, tmp_path):
+        case = self._load_one(loader, tmp_path, {
+            "responsibility_field": "桌面", "feature_code": "LOCAL-0390",
+        })
+        assert case.responsibility_field == "桌面"
+        assert case.feature_code == "LOCAL-0390"
+
+    def test_absent_fields_default_to_empty_string(self, loader, tmp_path):
+        """两个字段都是可选的，缺省不能报错（存量用例大量没写 feature_code）。"""
+        case = self._load_one(loader, tmp_path, {})
+        assert case.responsibility_field == ""
+        assert case.feature_code == ""
+
+    def test_dirty_values_are_conservatively_normalized(self, loader, tmp_path):
+        """只去空白与残留引号，**不做同义词映射** —— 映射错会把缺陷挂到别的域下。"""
+        case = self._load_one(loader, tmp_path, {
+            "responsibility_field": "  '桌面'  ", "feature_code": "  LOCAL-0390 ",
+        })
+        assert case.responsibility_field == "桌面"
+        assert case.feature_code == "LOCAL-0390"
+
+    def test_none_values_do_not_crash(self, loader, tmp_path):
+        case = self._load_one(loader, tmp_path, {
+            "responsibility_field": None, "feature_code": None,
+        })
+        assert (case.responsibility_field, case.feature_code) == ("", "")
+
+    def test_feature_code_is_not_validated_against_jira(self, loader, tmp_path):
+        """加载期**绝不去打 Jira 接口校验**编码，否则 Jira 挂了冒烟就跑不了。
+
+        所以任何字符串都能加载成功，格式对不对由提单侧（resolve-value 404）发现。
+        """
+        case = self._load_one(loader, tmp_path, {"feature_code": "随便写的东西"})
+        assert case.feature_code == "随便写的东西"

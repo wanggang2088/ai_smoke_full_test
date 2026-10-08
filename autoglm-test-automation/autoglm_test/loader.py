@@ -243,6 +243,13 @@ class TestCaseLoader:
         # 解析 module
         module = str(raw.get("module", ""))
 
+        # ---- 归属与追溯（可选，纯透传，不参与执行）----
+        # 只做保守归一化（去空白 + 去残留引号），**不做同义词映射** ——
+        # 现网责任田取值不干净（有把模块名写进责任田的、有带行内注释残留的），
+        # 映射错会把缺陷挂到别的域下。脏值应在用例侧按明细表修正。
+        responsibility_field = str(raw.get("responsibility_field", "") or "").strip().strip("'\"")
+        feature_code = str(raw.get("feature_code", "") or "").strip()
+
         # 解析 timeout
         timeout = raw.get("timeout", 300)
         if not isinstance(timeout, (int, float)):
@@ -338,6 +345,8 @@ class TestCaseLoader:
             name=name,
             steps=steps,
             module=module,
+            responsibility_field=responsibility_field,
+            feature_code=feature_code,
             priority=priority,
             tags=[str(t) for t in tags],
             timeout=int(timeout),

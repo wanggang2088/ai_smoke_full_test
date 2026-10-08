@@ -110,6 +110,13 @@ class TestReporter:
             "case_id": case_result.case.id,
             "case_name": case_result.case.name,
             "module": case_result.case.module,
+            # ---- 用例元信息（嵌套对象）----
+            # 扁平的 case_id / case_name / module **保留不动**：批量报告、HTML 模板、
+            # 平台回调都在读它们，改结构等于把下游全打断。这里是**新增**一份完整元信息，
+            # 给需要归属/追溯字段的消费者（缺陷自动提单插件要 responsibility_field 定
+            # 特性树兜底节点、要 feature_code 定精确节点、要 priority 定 Jira 优先级）。
+            # 恒定输出该键、每个子键都给默认值，下游不必做存在性判断。
+            "case": TestReporter._case_meta_to_dict(case_result.case),
             "status": case_result.status.value,
             "duration": case_result.duration,
             "started_at": case_result.started_at,
@@ -124,6 +131,29 @@ class TestReporter:
                 TestReporter._step_result_to_dict(sr)
                 for sr in case_result.step_results
             ],
+        }
+
+    @staticmethod
+    def _case_meta_to_dict(case: TestCase) -> dict:
+        """用例元信息。**只输出归属/追溯类字段，不输出执行开关。**
+
+        不用 `dataclasses.asdict(case)`：那会把 platform_branches / precondition /
+        required_spd_features 等执行细节整棵倒进报告，报告体积翻倍且大部分没人读。
+        """
+        return {
+            "id": case.id,
+            "name": case.name,
+            "module": case.module,
+            "responsibility_field": getattr(case, "responsibility_field", "") or "",
+            "feature_code": getattr(case, "feature_code", "") or "",
+            # priority 是枚举，取 .value 才是 "P0"/"P1"/"P2" 这种下游能直接用的字面量
+            "priority": getattr(case.priority, "value", str(case.priority)),
+            "tags": list(case.tags or []),
+            "gate_stage": getattr(case, "gate_stage", "") or "",
+            # case 级 setup 会被 loader 自动补 @adb:home，原样输出即可 ——
+            # 提单插件把它渲染成工单的「前置条件」
+            "setup": [{"action": s.action} for s in (case.setup or [])],
+            "precondition": [{"action": s.action} for s in (case.precondition or [])],
         }
 
     @staticmethod

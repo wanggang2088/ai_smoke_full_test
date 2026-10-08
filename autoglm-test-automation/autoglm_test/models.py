@@ -118,6 +118,18 @@ class TestCase:
     name: str
     steps: list[TestStep]
     module: str = ""                     # 所属模块
+    # ---- 归属与追溯（**执行行为完全不受影响**，只为下游消费）----
+    # responsibility_field（责任田）：YAML Schema 的必填字段，取值以「仓库、目录明细表」为准。
+    #   **缺陷自动提单插件靠它定特性树兜底节点** —— 它为空时提单插件只能记 pending、
+    #   一张单也提不出来（不做模糊兜底：把不相关缺陷堆到同一特性下比不提更坏）。
+    #   曾经 loader 直接丢掉这个字段，于是提单的兜底层实际是死的，故显式建模。
+    responsibility_field: str = ""
+    # feature_code：Jira 特性树编码（如 LOCAL-0390 / SF-YYYYMM-XXXXXX）。
+    #   **用例 id 不是特性编码**（它是"当月+随机 6 位"占位符，实测按 id 查特性树命中率
+    #   仅 8% 且其中 25% 撞号），所以要研发显式写明这一条对应哪个特性节点。
+    #   非必填：缺省时提单插件退到「按责任田兜底」，只是特性粒度粗一层。
+    #   ⚠ 加载期**绝不去打 Jira 接口校验它** —— 那会把执行框架和 Jira 的可用性绑死。
+    feature_code: str = ""
     priority: Priority = Priority.P1
     tags: list[str] = field(default_factory=list)
     timeout: int = 300                   # 用例超时（秒）

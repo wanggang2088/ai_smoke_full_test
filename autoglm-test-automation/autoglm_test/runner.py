@@ -26,6 +26,7 @@ from autoglm_test.exceptions import (
 )
 from autoglm_test.filter import filter_cases
 from autoglm_test.loader import TestCaseLoader
+from autoglm_test.metrics import MIN_BUSINESS_CONFIDENCE
 from autoglm_test.models import (
     AssertResult,
     CaseResult,
@@ -948,6 +949,7 @@ class TestRunner:
         status = StepStatus.PASSED
         screenshot_diagnosis: dict[str, Any] | None = None
         step_diagnostic: dict[str, Any] | None = None
+        metadata: dict[str, Any] | None = None
         executor = {
             "adb": "adb",
             "tap": "adb_replay",
@@ -1180,9 +1182,9 @@ class TestRunner:
                         confidence=0.0,
                     )
 
-            # 5.5 坐标优先 + 视觉兜底：replay 坐标点击后断言未过 → 退回让 agent 视觉补点
-            #     一次（异形设备比例飘了时的备份）。常态（同机/同系列）坐标已点准、断言已过，
-            #     不进入此分支、不产生额外 AI 调用。兜底后以复检断言结果为准。
+            # 5.5 坐标优先 + 视觉兜底：首帧判否可能只是目标态尚未渲染完成。
+            #     动作兜底前只读复检一次，明确通过就停止，避免 Agent 破坏已完成的目标态。
+            #     首次通过不增加请求；无法确认则仍走原动作兜底，不放宽判据。
             if (
                 used_replay_tap
                 and step.assertion
@@ -1190,19 +1192,29 @@ class TestRunner:
                 and assert_result is not None
                 and not assert_result.passed
             ):
-                try:
-                    fb_result, fb_shots = self._run_vision_fallback(step, exec_mode)
-                    screenshots.extend(fb_shots)
-                    if fb_result is not None:
-                        assert_result = fb_result
-                        status = (
-                            StepStatus.PASSED
-                            if fb_result.passed
-                            else StepStatus.FAILED
-                        )
-                        fallback_used = True
-                except StepTimeoutError:
-                    logger.warning("视觉兜底执行超时，保持坐标点击的失败结论: %s", step.action[:40])
+                recheck = None
+                if contract.assertion_type == "visual":
+                    recheck, recheck_shots, recheck_info = self._recheck_before_vision_fallback(step)
+                    screenshots.extend(recheck_shots)
+                    metadata = {"pre_fallback_recheck": recheck_info}
+                if recheck is not None:
+                    assert_result = recheck
+                    status = StepStatus.PASSED
+                    # 只读复检不是动作兜底，fallback_used 保持 False。
+                else:
+                    try:
+                        fb_result, fb_shots = self._run_vision_fallback(step, exec_mode)
+                        screenshots.extend(fb_shots)
+                        if fb_result is not None:
+                            assert_result = fb_result
+                            status = (
+                                StepStatus.PASSED
+                                if fb_result.passed
+                                else StepStatus.FAILED
+                            )
+                            fallback_used = True
+                    except StepTimeoutError:
+                        logger.warning("视觉兜底执行超时，保持坐标点击的失败结论: %s", step.action[:40])
 
             # 5.6 弹窗遮挡复检：视觉断言判否 → 先看是不是被模态弹窗盖住了，
             #     清掉了就重新截图重判一次；没清掉则保持原结论、不产生额外 AI 调用。
@@ -1248,6 +1260,7 @@ class TestRunner:
             screenshots=screenshots,
             screenshot_diagnosis=screenshot_diagnosis,
             diagnostic=step_diagnostic,
+            metadata=metadata,
             action_kind=contract.action_type,
             assertion_kind=contract.assertion_type,
             executor=executor,
@@ -1875,6 +1888,57 @@ class TestRunner:
         )
         # 等滑动后界面响应稳定，再交后续断言截图
         time.sleep(0.8)
+
+    def _recheck_before_vision_fallback(
+        self, step: TestStep
+    ) -> tuple[AssertResult | None, list[str], dict[str, Any]]:
+        """动作兜底前只读复检一次；仅返回明确有效的通过结果。
+
+        不点击、不清弹窗、不调用带恢复动作的截图诊断。截图或裁判不可用、
+        低置信度及降级结果都不能覆盖原失败结论，由调用方继续原兜底。
+        """
+        shots: list[str] = []
+        info: dict[str, Any] = {"status": "unavailable"}
+        if self.screenshot_manager is None or self.assertion_checker is None:
+            info["reason"] = "missing_dependency"
+            logger.info("动作兜底前只读复检不可用，继续原兜底: %s", step.action[:40])
+            return None, shots, info
+
+        logger.info("坐标断言未过，动作兜底前重新截图只读复检一次: %s", step.action[:40])
+        try:
+            # 必须用这次新截图，不能在采图失败后拿旧 latest 冒充复检。
+            shot = self.screenshot_manager.capture(f"pre_fallback_{step.action[:20]}")
+            shots.append(shot.path)
+            info["screenshot_path"] = shot.path
+            if not shot.base64_content:
+                info["reason"] = "empty_screenshot"
+                logger.warning("动作兜底前复检截图为空，继续原兜底: %s", step.action[:40])
+                return None, shots, info
+            result = self.assertion_checker.check(shot.base64_content, step.assertion)
+            confidence = float(result.confidence)
+            # confidence=0.0 是降级放行标记；NaN/无穷及越界值同样不能确认目标态。
+            if not 0.0 <= confidence <= 1.0:
+                info.update(status="inconclusive", reason="invalid_confidence")
+                logger.warning("动作兜底前复检置信度无效，继续原兜底: %s", step.action[:40])
+                return None, shots, info
+            info.update(passed=result.passed, confidence=confidence)
+            if result.passed is True and confidence >= MIN_BUSINESS_CONFIDENCE:
+                info["status"] = "passed"
+                logger.info("动作兜底前只读复检通过，目标态已满足，未执行动作兜底: %s", step.action[:40])
+                return replace(
+                    result,
+                    screenshot_path=shot.path,
+                    explanation=f"[动作兜底前只读复检通过，未执行动作] {result.explanation or ''}",
+                ), shots, info
+            info["status"] = "failed" if result.passed is False else "inconclusive"
+            logger.info(
+                "动作兜底前只读复检未明确通过（passed=%s, confidence=%.2f），继续原兜底: %s",
+                result.passed, confidence, step.action[:40],
+            )
+        except Exception as exc:
+            info.update(status="unavailable", reason="recheck_error")
+            logger.warning("动作兜底前只读复检失败，继续原兜底: %s", exc)
+        return None, shots, info
 
     def _run_vision_fallback(
         self, step: TestStep, exec_mode: str

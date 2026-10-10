@@ -28,6 +28,7 @@
 | gate_stage | enum | 否 | `shadow` / `enforcing` / `quarantined`（默认shadow）—— 灰度阶段，决定失败时能否拦门禁，详见 §8 |
 | test_type | enum | 否 | `功能测试` / `UI测试` / `接口测试` / `性能测试`（默认`功能测试`） |
 | feature_id | string | 否 | 关联特性ID，如 `HM-FL-001`，用于代码变更→测试触发的追溯 |
+| feature_code | string | 否 | **Jira 特性树编码**，如 `LOCAL-0390`。缺陷自动提单靠它把工单挂到精确特性节点上；缺省时退到「按责任田兜底」。与 `feature_id`（代码映射系统的特性 ID）不是一回事，详见 §6 |
 | required_spd_features | list<string> | 否 | 当前机型执行本用例必须支持的 SPD 四级特性编码；多项为 AND，缺省不启用门控，详见 §9 |
 | related_files | list<string> | 否 | 关联的代码文件路径，如 `["handlemode/src/.../HandleModeManager.kt"]` |
 | timeout | int | 否 | 单步超时秒数（默认60） |
@@ -184,6 +185,34 @@ related_files:
 ```
 
 **用途**：支持更精细的文件级影响分析，补充 `feature_id` 的特性级追溯。
+
+### feature_code（Jira 特性树编码）
+
+**与 `feature_id` 不是一回事**，别混：
+
+| 字段 | 指向 | 谁消费 |
+|------|------|--------|
+| `feature_id` | **代码映射系统**的特性 ID（`HM-FL-001`） | 门禁按代码变更筛用例 |
+| `feature_code` | **Jira 特性树**节点编码（`LOCAL-0390`） | 缺陷自动提单（工单的「特性关联」字段） |
+| `required_spd_features` | **SPD** 四级特性编码（`SF-202507-002591`） | 机型门控，决定这条用例该不该跑 |
+
+```yaml
+feature_code: "LOCAL-0390"
+```
+
+**为什么必须显式写、不能从 `id` 推**：用例 `id` 的中间 6 位是**生成时的随机占位符**，
+不是特性编码。2026-09 拿 415 条真实用例的 99 个候选编码逐个打 Jira `resolve-value`：
+命中 8 条（8%），其中 2 条是撞号，真正可用约 5%；`SF-202608` 那批 40 个候选全军覆没；
+`id` 格式本身也不统一（19 条不符合 `SF-YYYYMM-XXXXXX-NN`），"剥掉 `-NN` 得到编码"
+不是一个确定操作。
+
+**禁止 AI 按用例名/模块猜测** —— 挂错特性会静默把工单路由到错误的项目库
+（`featureType` 决定进 tOS 库还是整机库），Jira 对跨库特性只给黄色提醒、REST 路径连提醒都没有。
+
+**缺省时会怎样**：提单退到「按责任田兜底」，挂到「自动化」L2 节点。不阻塞提单，
+但所有域的单都堆在同一特性下 —— 覆盖率就是特性精确度的唯一上限。
+
+> ⚠ **加载期绝不去打 Jira 接口校验这个字段**：那会把执行框架和 Jira 的可用性绑死。
 
 ### test_type
 

@@ -3206,7 +3206,10 @@ class TestRunner:
         for step in case.setup:
             result = self._execute_step(step, exec_mode=case.exec_mode)
             step_results.append(result)
-            if result.status != StepStatus.PASSED:
+            # SKIPPED 只来自幂等前置命中（目标态已成立、未执行动作），与 steps 循环一致
+            # 视为通过。否则 setup 里的 toggle 步（如"面板已展开则不点"）一命中就把
+            # 整条用例判 ERROR —— 目标态成立反而失败。
+            if result.status not in (StepStatus.PASSED, StepStatus.SKIPPED):
                 return False, step_results
         logger.info("用例 %s 的 setup 步骤全部通过", case.id)
         return True, step_results

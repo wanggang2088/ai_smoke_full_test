@@ -3983,6 +3983,31 @@ class TestCaseHomeReset:
         runner.run_case(case)
         assert called["n"] == 1
 
+    def test_retry_also_resets_to_home(self, monkeypatch):
+        """重试前也要归位：首次尝试失败在半途时设备可能停在任意界面。
+
+        回归 SF-202608-310476-01：首次停在设置应用里，重试第 1 步在设置页里
+        下滑、必败，报告只剩这条误导性失败。setup 不含 home 时尤其依赖这一步。
+        """
+        import autoglm_test.runner as runner_module
+        monkeypatch.setattr(runner_module.time, "sleep", lambda s: None)
+        runner = _make_runner(max_retries=1)
+        calls: list = []
+        runner._reset_to_home = lambda **kw: calls.append(kw)
+        runner._run_setup = lambda case: (True, [])
+        runner._execute_step = lambda step, **kw: StepResult(
+            step=step, status=StepStatus.FAILED, duration=0.0, agent_steps=0,
+            assert_result=None, error_message="boom", screenshots=[],
+        )
+        case = TestCase(
+            id="C1", name="n", steps=[TestStep(action="做点什么")],
+            setup=[TestStep(action="@adb:shell am force-stop x")],
+        )
+        result = runner.run_case(case)
+        assert result.status == CaseStatus.FAILED
+        # 首次 1 次 + 重试 1 次；setup 首步不是 home → 两次都不跳过 home
+        assert calls == [{"skip_home": False}, {"skip_home": False}]
+
     def test_reset_disabled_by_config(self, monkeypatch):
         import autoglm_test.runner as runner_module
         monkeypatch.setattr(runner_module.time, "sleep", lambda s: None)

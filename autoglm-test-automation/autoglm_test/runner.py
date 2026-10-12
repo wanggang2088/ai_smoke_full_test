@@ -3562,6 +3562,15 @@ class TestRunner:
                     except Exception as reset_exc:  # noqa: BLE001
                         logger.warning("重试前 agent.reset() 失败: %s", reset_exc)
 
+                    # 重试前同样归位（与首次执行第 0 步一致）：上一次尝试失败在半途，
+                    # 设备可能停在任意界面。SF-202608-310476-01 在 20261004 X6878 / 20261010 LK7K
+                    # 两轮都是"重试挂在第 1 步「桌面下滑进全局搜索」"、而首次尝试已跑了 ~40s；
+                    # 本地复现：首次若停在设置应用里，重试那一滑落在设置页上、必败。报告只留
+                    # 最后一次尝试，真正的首次失败点就被这条误导性失败盖掉。setup 不含 home 的用例
+                    # 尤其依赖这一步 —— 项目约定归位是执行器职责、不写进 case 级 setup。
+                    if getattr(self.config, "case_home_reset", True):
+                        self._reset_to_home(skip_home=self._setup_starts_with_home(case))
+
                     # 重新执行 setup (需求 8.4)
                     setup_passed, _ = self._run_setup(case)
                     if not setup_passed:

@@ -338,3 +338,8 @@ class RunnerConfig:
     # 覆盖存量用例（不用逐条改 cases.yaml），且前一条用例异常退出时它的 teardown
     # 未必执行到、设备可能停在任意界面，靠用例自己归位并不可靠。
     case_home_reset: bool = True
+    # 归位时额外 force-stop「最近任务」里的后台应用（白名单/桌面除外）。
+    # 只杀前台不够：teardown 回桌面后应用退到后台、task 栈停在子页面，下一条用例
+    # 点图标/am start 会回到旧子页面。环境变量 AUTOGLM_CASE_CLEAR_RECENTS 可覆盖（0 关闭）。
+    # 仅在 case_home_reset 开启时生效（它是归位流程的一部分）。
+    case_clear_recents: bool = True

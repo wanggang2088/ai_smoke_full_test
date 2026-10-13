@@ -339,6 +339,36 @@ _HOME_RESET_KEEP_ALIVE_HINTS = (
     "ime",
 )
 
+# 用例前归位时清理「最近任务」里的后台应用（`_clear_recent_apps`）。
+#
+# 背景（16306705AR100136 / Infinix X6878 实测）：只杀前台应用不够。上一条用例的
+# teardown 已 `@adb:home` 回桌面后，前台是 launcher，`_force_stop_foreground_app`
+# 什么都不杀；但 `dumpsys activity recents` 里还挂着 12 个后台 task，其中 Settings
+# 停在 `Settings$DisplaySettingsActivity`。下一条用例点图标或 `am start` 时系统把
+# 旧 task 拉回前台，落到的是**上一条用例留下的子页面**而不是首页 —— 用例里因此
+# 手写了十几处 `am force-stop com.android.settings`（见 TranSettings/case.yaml 文件头
+# 注释 A、framework_base/notification/cases_dnd.yaml）。
+#
+# 包名取 Task 块的 `mActivityComponent=pkg/cls` 或 `Visible recent tasks` 段的
+# `realActivity={pkg/cls}`（实测本机型两段都有、realActivity 不在 Task 块内），
+# **不取** Task 行的 `A=uid:affinity`：
+# affinity 不一定是包名（实测 `com.android.settings.root`、
+# `com.transsion.camera.app.CameraActivity`），拿它去 force-stop 是空操作。
+_RECENT_TASK_LINE_RE = re.compile(r"^\s*\*\s*Recent #\d+:\s*Task\{")
+_RECENT_TASK_INFO_LINE_RE = re.compile(r"^\s*\*\s*RecentTaskInfo #\d+:")
+_RECENT_REAL_ACTIVITY_RE = re.compile(r"realActivity=\{([A-Za-z][\w.]*)/")
+_RECENT_COMPONENT_RE = re.compile(r"^\s*mActivityComponent=([A-Za-z][\w.]*)/")
+# 合法包名（防御：拼进单条 shell 命令前再校验一次，不合法的直接丢弃）
+_PACKAGE_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
+# 清理 recents 时额外排除的包（全小写精确比对）。ADBKeyboard 已被
+# `_HOME_RESET_KEEP_ALIVE_HINTS` 的子串覆盖，这里显式再列一次，防止白名单日后被收窄时漏掉。
+_RECENTS_CLEAR_EXCLUDE_PACKAGES = frozenset({"com.android.adbkeyboard", "android"})
+# 多个包合并成一次 `adb shell "am force-stop a; am force-stop b; ..."`，
+# 单次总超时上限（秒）。实测 12 个包约 1~2s，留足余量但不让归位卡太久。
+_RECENTS_CLEAR_TIMEOUT_SEC = 20
+# 单次最多清理的包数（防御异常输出把命令行撑爆）
+_RECENTS_CLEAR_MAX_PACKAGES = 40
+
 # mCurrentFocus 指向通知栏/快捷设置面板时的窗口名（没有包名，force-stop 无从下手）。
 #
 # 实测这是 keyguard 显示中的典型表现：run 3bb0a65e 里 app-recent 的 15 条用例
@@ -568,6 +598,28 @@ _ADB_TEXT_KEYS = {"text", "input_text", "type"}
 # 可用 AUTOGLM_INPUT_TEXT_SETTLE_MS 覆盖。
 _INPUT_TEXT_SETTLE_MS = 1500
 
+# 冷启动应用：@adb:launch <package> / @adb:launch action=<intent.action>
+#
+# 为什么需要直通：
+#   1) "在桌面点击设置图标"交给 AI 时偶发找错应用（同名/相似图标），概率低但会让整条用例跑偏；
+#   2) 应用若还在后台，点图标会回到上一条用例留下的子页面而非首页 —— 这里先 force-stop
+#      再启动，保证每次都是冷启动落在入口页；
+#   3) `action=` 形式让研发不必知道包名（如 android.settings.SOUND_SETTINGS），
+#      包名由设备侧 `cmd package resolve-activity` 解析。
+# 启动后轮询 mCurrentFocus 直到焦点属于目标包，不成立则该步 ERROR —— 不让"启动了个
+# 寂寞"静默流到断言里才暴露。
+_ADB_LAUNCH_KEYS = {"launch"}
+# 焦点轮询间隔（秒）
+_LAUNCH_FOCUS_POLL_SEC = 0.5
+# 焦点落到目标包后的稳定等待（毫秒）：冷启动有闪屏/首帧重绘，立刻截图会拍到半成品
+# （cases_dnd.yaml 里 `am start -W ...; sleep 3` 就是同一个教训）。
+# 用毫秒+_env_int，理由同 _INPUT_TEXT_SETTLE_MS。可用 AUTOGLM_LAUNCH_SETTLE_MS 覆盖。
+_LAUNCH_SETTLE_MS = 1500
+# intent action 合法字符（拼进 shell 前校验，防注入）
+_INTENT_ACTION_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
+# resolve-activity --brief 输出的组件行：pkg/cls（cls 可能是 .Short 或带 $ 的内部类）
+_COMPONENT_RE = re.compile(r"^([A-Za-z][\w.]*)/([\w.$]+)$")
+
 # 长按时长(毫秒),需明显大于系统长按阈值(通常 ~400ms)
 _EDIT_MODE_LONGPRESS_MS = 800
 # 固定/回退落点的纵向位置占屏幕高度比例(顶部空白带,避开应用图标)
@@ -648,6 +700,66 @@ def _env_bool(name: str, default: bool) -> bool:
     if raw is None or not raw.strip():
         return default
     return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+# mCurrentFocus 行里的包名，形如:
+#   mCurrentFocus=Window{56df3a4 u0 com.transsion.launcher3/com.android...QuickstepLauncher}
+_FOCUS_PACKAGE_RE = re.compile(r"mCurrentFocus=Window\{[^}]*?\s([A-Za-z][\w.]*)/")
+
+
+def _is_keep_alive_package(package: str) -> bool:
+    """归位时不能杀的包（桌面/SystemUI/输入法），见 _HOME_RESET_KEEP_ALIVE_HINTS。"""
+    low = (package or "").lower()
+    return any(hint in low for hint in _HOME_RESET_KEEP_ALIVE_HINTS)
+
+
+def _parse_recent_task_packages(text: str) -> list[str]:
+    """从 `dumpsys activity recents` 输出解析后台 task 的包名（保序去重）。
+
+    两种块都认（16306705AR100136 / Android 实测两段都有，旧版本只有前一段）：
+      1. `* Recent #N: Task{...}` 块：取 `mActivityComponent=pkg/cls`，
+         或（旧格式）块内的 `realActivity={pkg/cls}`；Task 行带 `type=home` 的整块跳过。
+      2. `Visible recent tasks` 段的 `* RecentTaskInfo #N:` 块：取 `realActivity={pkg/cls}`，
+         块内 `activityType=home` 的跳过。
+    每块只取第一个命中。**不读 Task 行的 `A=uid:affinity`** —— affinity 不一定是包名
+    （实测 `com.android.settings.root`）。
+    """
+    candidates: list[tuple[str, bool]] = []  # (包名, 是否 home 块)
+    in_block = False
+    block_pkg = ""
+    block_home = False
+
+    def flush() -> None:
+        if in_block and block_pkg:
+            candidates.append((block_pkg, block_home))
+
+    for line in (text or "").splitlines():
+        if _RECENT_TASK_LINE_RE.match(line) or _RECENT_TASK_INFO_LINE_RE.match(line):
+            flush()
+            in_block = True
+            block_pkg = ""
+            block_home = "type=home" in line
+            continue
+        if "Visible recent tasks" in line:
+            flush()
+            in_block, block_pkg, block_home = False, "", False
+            continue
+        if not in_block:
+            continue
+        if "activityType=home" in line:
+            block_home = True
+        if block_pkg:
+            continue
+        match = _RECENT_COMPONENT_RE.search(line) or _RECENT_REAL_ACTIVITY_RE.search(line)
+        if match:
+            block_pkg = match.group(1)
+    flush()
+
+    packages: list[str] = []
+    for pkg, is_home in candidates:
+        if not is_home and pkg not in packages:
+            packages.append(pkg)
+    return packages
 
 
 class PhoneAgent(Protocol):
@@ -1997,6 +2109,7 @@ class TestRunner:
           - 手势导航上滑回桌面: @adb:swipe_up_home
           - 清引导弹窗: @adb:dismiss_popups
           - 文本输入(往已聚焦的输入框打字): @adb:text <内容>
+          - 冷启动应用(force-stop + 启动 + 焦点校验): @adb:launch <package> / @adb:launch action=<intent.action>
           - 文件传输: @adb:push <local_path> <remote_path> / @adb:pull <remote_path> <local_path>
           - 自定义 shell: @adb:shell <command>
 
@@ -2060,6 +2173,14 @@ class TestRunner:
         # 4.6) 手势导航上滑回桌面类：@adb:swipe_up_home
         if raw_key in _ADB_SWIPE_UP_HOME_KEYS:
             self._swipe_up_home(adb_timeout, action)
+            return 0
+
+        # 4.65) 冷启动应用类：@adb:launch <package> / @adb:launch action=<intent.action>
+        # 同 @adb:text：判断用 raw_key 首 token，参数取 raw（包名/action 大小写敏感）。
+        if raw_key.split(None, 1)[0] in _ADB_LAUNCH_KEYS:
+            parts = raw.split(None, 1)
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            self._launch_app(arg, timeout, action)
             return 0
 
         # 4.7) 文本输入类：@adb:text <内容>（往当前聚焦的输入框打字）
@@ -2202,6 +2323,161 @@ class TestRunner:
         logger.info("@adb:text 已输入 %d 个字符: %r", len(content), content)
         settle_ms = _env_int("AUTOGLM_INPUT_TEXT_SETTLE_MS", _INPUT_TEXT_SETTLE_MS)
         time.sleep(settle_ms / 1000)
+
+    def _launch_app(self, arg: str, timeout: int, action: str) -> None:
+        """@adb:launch：force-stop 后冷启动应用，并确认焦点落到目标包。
+
+        两种语法（参数大小写原样保留，包名/action 都是大小写敏感的）：
+          - `@adb:launch <package>`：启动桌面入口 Activity
+            （resolve-activity LAUNCHER 取组件 → `am start -W -n`；解析不到退回 monkey）
+          - `@adb:launch action=<intent.action>`：按 action 直达页面（`am start -W -a`）
+
+        action 形式**解析不到目标包时直接判 ERROR**，不"照样 am start"：
+        这条指令的承诺是「冷启动 + 焦点校验」，不知道包名两件事都做不到 ——
+        既 force-stop 不了（可能回到旧子页面），也判断不了焦点对不对，
+        放行只会让问题拖到断言阶段才以"画面不对"的形式暴露。解析到系统选择器
+        （包名 `android`，即多个应用都能处理该 action）同理判 ERROR。
+        """
+        if not arg:
+            raise ValueError(
+                f"@adb:launch 缺少参数: {action!r}"
+                "（用法 @adb:launch <package> 或 @adb:launch action=<intent.action>）"
+            )
+        if len(arg.split()) != 1:
+            raise ValueError(
+                f"@adb:launch 格式错误，只接受一个参数: {action!r}"
+                "（用法 @adb:launch <package> 或 @adb:launch action=<intent.action>）"
+            )
+        adb_timeout = max(5, timeout)
+        deadline = time.time() + adb_timeout
+
+        intent_action = ""
+        if arg.lower().startswith("action="):
+            intent_action = arg[len("action="):]
+            if not _INTENT_ACTION_RE.match(intent_action):
+                raise ValueError(
+                    f"@adb:launch 的 intent action 不合法: {intent_action!r}"
+                    "（形如 action=android.settings.SOUND_SETTINGS）"
+                )
+            component = self._resolve_activity(["-a", intent_action], adb_timeout, action)
+            if not component:
+                raise RuntimeError(
+                    f"@adb:launch 无法解析 intent action {intent_action} 对应的 Activity"
+                    "（resolve-activity 无匹配），该设备上可能不存在此页面"
+                )
+            package = component.split("/", 1)[0]
+            if package == "android":
+                raise RuntimeError(
+                    f"@adb:launch action={intent_action} 匹配到多个应用（系统选择器 {component}），"
+                    "无法确定目标包，请改用 @adb:launch <package>"
+                )
+        else:
+            if not _PACKAGE_NAME_RE.match(arg):
+                raise ValueError(
+                    f"@adb:launch 包名不合法: {arg!r}"
+                    "（形如 com.android.settings；按 action 启动请写 action=<intent.action>）"
+                )
+            package = arg
+            component = self._resolve_activity(
+                ["-a", "android.intent.action.MAIN",
+                 "-c", "android.intent.category.LAUNCHER", package],
+                adb_timeout, action,
+            )
+
+        # 冷启动：先杀掉（含后台 task 栈），避免回到上一条用例留下的子页面
+        self._adb_run(["shell", "am", "force-stop", package], adb_timeout, action)
+
+        if intent_action:
+            out = self._adb_run(
+                ["shell", "am", "start", "-W", "-a", intent_action], adb_timeout, action,
+            )
+        elif component:
+            # 组件名可能含 `$`（内部类），adb shell 会把参数拼成一条命令交给设备端 sh，
+            # 不加单引号 `$Xxx` 会被展开成空串
+            out = self._adb_run(
+                ["shell", "am", "start", "-W", "-n", f"'{component}'"], adb_timeout, action,
+            )
+        else:
+            logger.info("@adb:launch %s 未解析到 LAUNCHER 组件，退回 monkey 启动", package)
+            try:
+                out = self._adb_run(
+                    ["shell", "monkey", "-p", package,
+                     "-c", "android.intent.category.LAUNCHER", "1"],
+                    adb_timeout, action,
+                )
+            except RuntimeError as exc:
+                raise RuntimeError(
+                    f"@adb:launch {package} 启动失败：未找到桌面入口 Activity"
+                    f"（应用未安装或没有 LAUNCHER 入口）: {exc}"
+                ) from exc
+            if "monkey aborted" in out or "No activities found" in out:
+                raise RuntimeError(
+                    f"@adb:launch {package} 启动失败：未找到桌面入口 Activity"
+                    f"（应用未安装或没有 LAUNCHER 入口）: {out[-200:]}"
+                )
+        if "Error" in out:
+            raise RuntimeError(f"@adb:launch 启动失败 ({action}): {out[-300:]}")
+
+        self._wait_focus_package(package, deadline, action)
+        logger.info("@adb:launch 已冷启动 %s，焦点已落到目标包", package)
+        settle_ms = _env_int("AUTOGLM_LAUNCH_SETTLE_MS", _LAUNCH_SETTLE_MS)
+        time.sleep(settle_ms / 1000)
+
+    def _resolve_activity(self, intent_args: list[str], timeout: int, action: str) -> str:
+        """`cmd package resolve-activity --brief <intent>`，返回 `pkg/cls`，解析不到返回空串。
+
+        输出形如（实测）::
+
+            priority=1 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true
+            com.android.settings/.Settings$SoundSettingsActivity
+
+        无匹配时是 `No activity found`。取最后一行能匹配组件格式的那行。
+        """
+        try:
+            out = self._adb_run(
+                ["shell", "cmd", "package", "resolve-activity", "--brief", *intent_args],
+                timeout, action,
+            )
+        except RuntimeError as exc:
+            logger.warning("@adb:launch resolve-activity 失败: %s", exc)
+            return ""
+        for line in reversed((out or "").splitlines()):
+            line = line.strip()
+            if _COMPONENT_RE.match(line):
+                return line
+        return ""
+
+    def _wait_focus_package(self, package: str, deadline: float, action: str) -> None:
+        """轮询 mCurrentFocus 直到焦点窗口属于 package；到 deadline 仍不成立抛 RuntimeError。
+
+        至少读一次焦点（命令本身耗时可能已吃掉大部分 timeout）。
+        """
+        last = ""
+        while True:
+            try:
+                last = self._adb_run(
+                    ["shell", "dumpsys window | grep -m 1 mCurrentFocus; true"],
+                    10, action,
+                ).strip()
+            except RuntimeError as exc:
+                last = f"<读取焦点失败: {exc}>"
+            match = _FOCUS_PACKAGE_RE.search(last)
+            if match and match.group(1) == package:
+                return
+            if time.time() >= deadline:
+                break
+            time.sleep(_LAUNCH_FOCUS_POLL_SEC)
+
+        low = last.lower()
+        hint = ""
+        if "keyguard" in low:
+            hint = "（焦点被锁屏 keyguard 占用，设备可能未解锁）"
+        elif any(h in low for h in _NOTIFICATION_SHADE_WINDOW_HINTS):
+            hint = "（焦点被通知栏/快捷设置面板 NotificationShade 占用，可能锁屏未解锁或通知栏展开）"
+        actual = match.group(1) if match else (last or "<空>")
+        raise RuntimeError(
+            f"@adb:launch 启动后焦点未落到目标包: 期望 {package}，实际焦点 {actual}{hint}"
+        )
 
     def _enter_edit_mode(self, timeout: int, action: str) -> None:
         """长按桌面空白处进入编辑模式（动态适配分辨率，自动避开控件）。
@@ -2638,7 +2914,7 @@ class TestRunner:
                 logger.warning("OOBE 标记回写失败 [%s]: %s: %s", label, type(exc).__name__, exc)
 
     def _reset_to_home(self, timeout: int = 15, *, skip_home: bool = False) -> None:
-        """用例执行前把设备归位到干净桌面：回桌面 + 清引导弹窗。
+        """用例执行前把设备归位到干净桌面：清前台/后台残留应用 + 回桌面 + 清引导弹窗。
 
         为什么放在 runner 而不是只靠用例 YAML 写 setup：
           1. **覆盖存量用例** —— 已入库的 cases.yaml 不用逐条改就能受益；
@@ -2671,10 +2947,24 @@ class TestRunner:
         # 清掉前台残留应用：@adb:home 按不掉全屏游戏/immersive 应用，
         # 必须 force-stop（见 _HOME_RESET_KEEP_ALIVE_HINTS 的背景说明）。
         # 放在 home **之前**：先把占前台的 app 杀掉，再按 home 才能真正落到桌面。
+        killed_foreground = ""
         try:
-            self._force_stop_foreground_app(timeout)
+            killed_foreground = self._force_stop_foreground_app(timeout)
         except Exception as exc:  # noqa: BLE001
             logger.warning("用例前归位（清前台残留应用）失败: %s", exc)
+
+        # 清掉「最近任务」里的后台应用：前台检查漏掉了已退到后台的 task 栈，
+        # 下一条用例点图标/am start 会回到旧子页面（见 _RECENT_TASK_LINE_RE 处背景）。
+        # skip_home=True 时照做 —— 用例 setup 里的 @adb:home 同样清不掉后台 task。
+        # 开关：RunnerConfig.case_clear_recents，环境变量 AUTOGLM_CASE_CLEAR_RECENTS 覆盖。
+        if _env_bool(
+            "AUTOGLM_CASE_CLEAR_RECENTS",
+            bool(getattr(self.config, "case_clear_recents", True)),
+        ):
+            try:
+                self._clear_recent_apps(timeout, already_stopped=killed_foreground)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("用例前归位（清最近任务后台应用）失败: %s", exc)
 
         if not skip_home:
             try:
@@ -2732,8 +3022,7 @@ class TestRunner:
             # 直接表现，日志里点明它才能一眼看出归位遇到的是 shade 而不是没读到。
             logger.debug("前台是通知栏/快捷设置面板，跳过 force-stop: %s", text[:120])
             return ""
-        # 形如: mCurrentFocus=Window{56df3a4 u0 com.transsion.launcher3/com.android...QuickstepLauncher}
-        match = re.search(r"mCurrentFocus=Window\{[^}]*?\s([A-Za-z][\w.]*)/", text)
+        match = _FOCUS_PACKAGE_RE.search(text)
         if match:
             return match.group(1)
         return ""
@@ -2755,8 +3044,7 @@ class TestRunner:
         package = self._read_foreground_package(timeout)
         if not package:
             return ""
-        low = package.lower()
-        if any(hint in low for hint in _HOME_RESET_KEEP_ALIVE_HINTS):
+        if _is_keep_alive_package(package):
             return ""
         self._adb_run(
             ["shell", "am", "force-stop", package],
@@ -2765,6 +3053,53 @@ class TestRunner:
         logger.info("用例前归位：清掉前台残留应用 %s", package)
         time.sleep(0.5)  # 等进程退出，避免紧接着的 home 又落回它的界面
         return package
+
+    def _clear_recent_apps(self, timeout: int = 15, *, already_stopped: str = "") -> list[str]:
+        """force-stop「最近任务」里所有非白名单的后台应用，返回被清理的包名列表。
+
+        为什么光杀前台不够（16306705AR100136 实测）：teardown 的 `@adb:home` 让应用
+        退到后台、task 栈停在子页面，此时前台是 launcher，`_force_stop_foreground_app`
+        一个都不杀；`dumpsys activity recents` 里却还有 12 个后台 task（Settings 停在
+        `Settings$DisplaySettingsActivity`）。下一条用例一点图标就回到那个子页面。
+
+        - 包名取 `realActivity={pkg/cls}`，排除 `type=home` task、
+          `_HOME_RESET_KEEP_ALIVE_HINTS` 白名单与 ADBKeyboard；
+        - 多个包合并成**一次** `adb shell`（`am force-stop a; am force-stop b; ...`），
+          总超时不超过 `_RECENTS_CLEAR_TIMEOUT_SEC`；
+        - `already_stopped`：本轮归位已杀过的前台包，不重复杀。
+
+        异常上抛给 `_reset_to_home`（它已 try 住只记 warning）。
+        """
+        out = self._adb_run(
+            ["shell", "dumpsys activity recents; true"],
+            timeout, "@adb:read_recents(用例前归位)",
+        )
+        packages = _parse_recent_task_packages(out)
+        if not packages:
+            logger.debug("用例前归位：最近任务里没有可解析的后台应用")
+            return []
+        targets = [
+            p for p in packages
+            if p != already_stopped
+            and _PACKAGE_NAME_RE.match(p)
+            and p.lower() not in _RECENTS_CLEAR_EXCLUDE_PACKAGES
+            and not _is_keep_alive_package(p)
+        ][:_RECENTS_CLEAR_MAX_PACKAGES]
+        if not targets:
+            logger.debug("用例前归位：最近任务里只有白名单应用，无需清理: %s", packages)
+            return []
+        shell_cmd = "; ".join(f"am force-stop {p}" for p in targets)
+        self._adb_run(
+            ["shell", shell_cmd],
+            min(max(5, timeout), _RECENTS_CLEAR_TIMEOUT_SEC),
+            "@adb:force-stop recents(用例前归位)",
+        )
+        logger.info(
+            "用例前归位：清理最近任务里的后台应用 %d 个: %s",
+            len(targets), ", ".join(targets),
+        )
+        time.sleep(0.5)  # 等进程退出
+        return targets
 
     def _wake_and_unlock(self, timeout: int = 15) -> None:
         """确保屏幕亮起且已解锁（无密码锁屏场景）。

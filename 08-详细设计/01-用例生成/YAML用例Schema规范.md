@@ -70,7 +70,7 @@ setup:
 | 层 | 做什么 | 触发条件 |
 |---|---|---|
 | `loader.py::_parse_case` | 加载时 `setup` 为空则自动补一步 `@adb:home`（内存中，**不改文件**） | `setup` 缺失或为 `[]` |
-| `runner.py::_reset_to_home` | 每条用例执行前「回桌面 + 清引导弹窗」 | `RunnerConfig.case_home_reset`（默认开） |
+| `runner.py::_reset_to_home` | 每条用例执行前「回桌面 + 清引导弹窗」；并 force-stop「最近任务」里的后台应用（桌面/SystemUI/输入法白名单除外），保证下一条用例点图标或 `am start` 是冷启动、不会回到上一条用例留下的子页面 | `RunnerConfig.case_home_reset`（默认开）；清后台另受 `RunnerConfig.case_clear_recents`（默认开）/ 环境变量 `AUTOGLM_CASE_CLEAR_RECENTS=0` 控制 |
 
 为什么需要两道：`loader` 那层保证「用例自身有归位起点」；`runner` 那层处理
 **前一条用例异常退出**（超时/崩在半途，它的 `teardown` 未必执行到，设备可能停在任意界面），
@@ -80,6 +80,8 @@ setup:
 就跳过自己那次 home，但**弹窗清理照做** —— 整机刷机 + 跳 OOBE 后 Launcher 仍会弹首次使用
 引导（实测 `How can I move icons in bulk?` + Skip/Next），它盖在桌面上会挡住一切操作，
 而 `@adb:home` **关不掉**，必须靠 `@adb:dismiss_popups`。
+
+框架每条用例前会清理最近任务里的后台应用，所以用例里不必再为「冷启动」手写 `am force-stop`；反过来，**不要依赖上一条用例留在后台的应用或 task**（如后台播放、预先打开的页面）——需要的前提在本用例 `setup` 里自己准备。打开应用推荐用 `"@adb:launch <package>"` 或 `"@adb:launch action=<intent.action>"`（force-stop + 冷启动 + 焦点校验，参数大小写原样保留）。
 
 ## 3. 完整示例
 

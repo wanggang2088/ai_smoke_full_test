@@ -260,6 +260,11 @@ class StepResult:
     executor: str | None = None
     judge: str | None = None
     fallback_used: bool = False
+    # ---- Agent 执行旁路（Tap Guard / Early Stop，缺省值与旧构造兼容）----
+    # 本步 Tap Guard 实际拦下的点击次数（不含预算耗尽后放行）；明细见 metadata["tap_guard"]。
+    tap_guard_blocked: int = 0
+    # 本步 Agent 是否因"目标态已满足"被提前结束；明细见 metadata["early_stop"]。
+    early_stopped: bool = False
 
 
 @dataclass
@@ -278,6 +283,8 @@ class CaseResult:
     # Duplicate IDs remain unchanged; these fields identify the execution instance.
     duplicate_case_id: bool = False
     duplicate_occurrence: int | None = None
+    # Crash/ANR 证据（完整 dict，含片段）；未采集或开关关闭时为 None。
+    crash_evidence: dict[str, Any] | None = None
 
 
 @dataclass
@@ -343,3 +350,10 @@ class RunnerConfig:
     # 点图标/am start 会回到旧子页面。环境变量 AUTOGLM_CASE_CLEAR_RECENTS 可覆盖（0 关闭）。
     # 仅在 case_home_reset 开启时生效（它是归位流程的一部分）。
     case_clear_recents: bool = True
+    # ---- Agent 执行旁路与失败现场证据（环境变量优先，每步/每用例读取）----
+    # Agent 点击前做控件树校验（近失点空 / 点错目标时拦下并回灌提示）。AUTOGLM_AGENT_TAP_GUARD 覆盖。
+    agent_tap_guard: bool = True
+    # Agent 每个动作后用本步断言只读探测，目标态已满足即结束本步。AUTOGLM_AGENT_EARLY_STOP 覆盖。
+    agent_early_stop: bool = True
+    # 用例结束后只读采集 crash/ANR 证据，被测包命中时改判 FAILED。AUTOGLM_CRASH_EVIDENCE 覆盖。
+    crash_evidence: bool = True

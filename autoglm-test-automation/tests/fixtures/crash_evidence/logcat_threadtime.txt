@@ -1,0 +1,4 @@
+--------- beginning of crash
+10-21 12:00:41.123 12345 12345 E AndroidRuntime: FATAL EXCEPTION: main
+10-21 12:00:41.123 12345 12345 E AndroidRuntime: Process: com.android.settings, PID: 12345
+10-21 12:00:41.123 12345 12345 E AndroidRuntime: java.lang.NullPointerException: npe in threadtime

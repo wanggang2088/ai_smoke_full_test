@@ -1,0 +1,22 @@
+Drop box contents: 120 entries
+Max entries: 1000
+Searching for: 2026-10-21 12:00:41
+Searching for: data_app_crash
+
+========================================
+2026-10-21 12:00:41 data_app_crash (text, 3120 bytes)
+Process: com.android.settings
+PID: 12345
+UID: 1000
+Flags: 0x38c8be45
+Package: com.android.settings v34 (14)
+Foreground: Yes
+Process-Runtime: 12000
+Build: TECNO/demo:14/UP1A/1:user/release-keys
+Dropped-Count: 0
+
+java.lang.NullPointerException: Attempt to invoke virtual method 'int java.lang.String.length()' on a null object reference
+	at com.android.settings.SettingsActivity.onCreate(SettingsActivity.java:123)
+	at android.app.Activity.performCreate(Activity.java:8000)
+
+========================================

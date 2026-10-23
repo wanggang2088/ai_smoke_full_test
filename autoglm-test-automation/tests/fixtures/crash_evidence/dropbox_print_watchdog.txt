@@ -1,0 +1,10 @@
+========================================
+2026-10-21 12:00:55 system_server_watchdog (compressed text, 150000 bytes)
+Process: system_server
+Subject: Blocked in handler on foreground thread (android.fg), Blocked in handler on main thread (main)
+Build: TECNO/demo:14/UP1A/1:user/release-keys
+
+----- pid 1500 at 2026-10-21 12:00:52.000000000+0800 -----
+Cmd line: system_server
+"android.fg" prio=5 tid=15 Blocked
+========================================

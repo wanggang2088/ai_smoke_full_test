@@ -82,3 +82,6 @@ _health_check_tmp.py
 # 缺失时 `ime enable` 返回 255 → setup 失败 → 整条用例记 ERROR 并被归成 platform_failure。
 # 实测踩过：插件在平台上跑 SF-202608-310477-01（a-z 抽屉搜索）必然 ERROR。
 # 该 APK 为第三方开源件（senzhk/ADBKeyBoard，约 17KB），已确认允许入库。
+
+# ===== AI 工作流过程产物（需求/设计/评审/验证报告，本地留档，不入库）=====
+.agents/tasks/

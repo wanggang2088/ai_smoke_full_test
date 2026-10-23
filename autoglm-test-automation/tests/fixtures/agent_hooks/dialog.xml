@@ -1,0 +1,9 @@
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+<node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.android.settings" content-desc="" clickable="false" focusable="false" scrollable="false" long-clickable="false" checkable="false" bounds="[60,800][1020,1600]">
+  <node index="0" text="Reset settings?" resource-id="android:id/alertTitle" class="android.widget.TextView" package="com.android.settings" content-desc="" clickable="false" focusable="false" scrollable="false" long-clickable="false" checkable="false" bounds="[120,860][960,960]" />
+  <node index="1" text="Don't ask again" resource-id="android:id/checkbox" class="android.widget.CheckBox" package="com.android.settings" content-desc="" clickable="true" focusable="true" scrollable="false" long-clickable="false" checkable="true" bounds="[120,1200][960,1300]" />
+  <node index="2" text="Cancel" resource-id="android:id/button2" class="android.widget.Button" package="com.android.settings" content-desc="" clickable="true" focusable="true" scrollable="false" long-clickable="false" checkable="false" bounds="[480,1440][720,1560]" />
+  <node index="3" text="OK" resource-id="android:id/button1" class="android.widget.Button" package="com.android.settings" content-desc="" clickable="true" focusable="true" scrollable="false" long-clickable="false" checkable="false" bounds="[740,1440][960,1560]" />
+</node>
+</hierarchy>

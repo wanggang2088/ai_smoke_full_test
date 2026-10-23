@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
+import math
 import os
 import re
 import subprocess
@@ -16,7 +18,10 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from autoglm_test.assertion import AssertionChecker
+from autoglm_test import agent_hooks
+from autoglm_test import assertion as _assertion_mod
 from autoglm_test import cmd_assertion
+from autoglm_test import crash_evidence
 from autoglm_test import luma_assertion
 from autoglm_test.exceptions import (
     AssertionCheckError,
@@ -702,6 +707,37 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
+_HOOK_SESSION_WARNED: set[str] = set()
+_HOOK_ONCE_LOCK = threading.Lock()
+_JUDGE_IS_AGENT_LOGGED: list[bool] = [False]
+
+
+def _warn_hook_session_failure(exc: Exception) -> None:
+    """Agent 旁路会话创建失败：进程内按异常类型去重告警一次。"""
+    key = type(exc).__name__
+    with _HOOK_ONCE_LOCK:
+        if key in _HOOK_SESSION_WARNED:
+            return
+        _HOOK_SESSION_WARNED.add(key)
+    logger.warning("Agent 旁路会话创建失败，本步按未启用 Tap Guard/早停执行: %s: %s", key, exc)
+
+
+def _instance_attr(obj: Any, name: str) -> Any:
+    """只读实例 __dict__ 中的属性（不触发 MagicMock 自动生成子属性）。"""
+    try:
+        return vars(obj).get(name)
+    except TypeError:
+        return None
+
+
+def _note_judge_is_agent_model_once() -> None:
+    with _HOOK_ONCE_LOCK:
+        if _JUDGE_IS_AGENT_LOGGED[0]:
+            return
+        _JUDGE_IS_AGENT_LOGGED[0] = True
+    logger.info("断言裁判与执行模型为同一 client，不做视觉早停探测（避免挤占执行模型配额）")
+
+
 # mCurrentFocus 行里的包名，形如:
 #   mCurrentFocus=Window{56df3a4 u0 com.transsion.launcher3/com.android...QuickstepLauncher}
 _FOCUS_PACKAGE_RE = re.compile(r"mCurrentFocus=Window\{[^}]*?\s([A-Za-z][\w.]*)/")
@@ -852,6 +888,14 @@ class TestRunner:
         self._secrets: dict[str, Any] | None = None
         # 当前套件所在目录（用于查找 credentials.yaml）
         self._suite_dir: str = ""
+        # ---- Agent 执行旁路（Tap Guard / Early Stop）与失败现场证据 ----
+        # 当前步骤的 Agent 旁路会话（_execute_step 包装层保存/恢复，@case: 嵌套安全）
+        self._agent_hook_session: agent_hooks.AgentHookSession | None = None
+        # 当前用例的 crash/ANR 证据上下文与结果（FEAT-002 填充；None 时相关登记空转）
+        self._crash_ctx: Any | None = None
+        self._crash_evidence: dict[str, Any] | None = None
+        # 设备端临时文件序号（Tap Guard dump / 早停探测截图共用，只含数字）
+        self._hook_seq = itertools.count(1)
 
     # ---------------------------------------------------------------------------
     # 凭证变量替换
@@ -999,6 +1043,44 @@ class TestRunner:
     def _execute_step(
         self, step: TestStep, exec_mode: str = "agent", idempotent: bool = False,
     ) -> StepResult:
+        """执行单个测试步骤（薄包装，实际流程见 ``_execute_step_impl``）。
+
+        包装层负责 Agent 旁路会话的生命周期：保存/恢复上一个会话（@case: 递归嵌套安全），
+        impl 返回后把会话结果写回 ``StepResult.tap_guard_blocked / early_stopped`` 与
+        ``metadata["tap_guard" / "early_stop"]``（与既有 metadata 合并），并打会话汇总日志。
+        存量测试以实例属性替换 ``runner._execute_step``，所以保留原名。
+        """
+        prev_session = getattr(self, "_agent_hook_session", None)
+        self._agent_hook_session = None
+        try:
+            result = self._execute_step_impl(step, exec_mode, idempotent)
+            session = self._agent_hook_session
+            if session is not None and result is not None:
+                self._apply_agent_hook_session(result, session)
+            # Crash 证据：步末前台采样登记被测包（ctx 为 None 时即返回，套件级步骤不采样）
+            if getattr(self, "_crash_ctx", None) is not None and result is not None:
+                self._sample_foreground_for_evidence(result)
+            return result
+        finally:
+            self._agent_hook_session = prev_session
+
+    def _apply_agent_hook_session(
+        self, result: StepResult, session: agent_hooks.AgentHookSession
+    ) -> None:
+        """把会话计数写回 StepResult；任何异常只告警，不影响步骤结论。"""
+        try:
+            meta = agent_hooks.session_to_metadata(session)
+            result.tap_guard_blocked = int(session.tg_blk)
+            result.early_stopped = bool(session.es_hit)
+            if meta:
+                result.metadata = {**(result.metadata or {}), **meta}
+            agent_hooks.log_session_summary(session, meta)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("写回 Agent 旁路结果失败（不影响步骤结论）: %s", exc)
+
+    def _execute_step_impl(
+        self, step: TestStep, exec_mode: str = "agent", idempotent: bool = False,
+    ) -> StepResult:
         """执行单个测试步骤。
 
         流程:
@@ -1053,6 +1135,13 @@ class TestRunner:
                 error_message=last.error_message,
                 screenshots=[s for r in sub_results for s in r.screenshots],
             )
+
+        # Agent 旁路会话（Tap Guard / Early Stop）：创建失败一律 fail-open，按未启用执行。
+        try:
+            self._agent_hook_session = self._create_agent_hook_session(step, contract, exec_mode)
+        except Exception as exc:  # noqa: BLE001
+            self._agent_hook_session = None
+            _warn_hook_session_failure(exc)
 
         screenshots: list[str] = []
         assert_result: AssertResult | None = None
@@ -2153,6 +2242,8 @@ class TestRunner:
         # 3) 整机重启类：@adb:reboot
         if raw_key in _ADB_REBOOT_KEYS:
             reboot_timeout = max(180, timeout)
+            # 重启清空内存里的 crash buffer（dropbox 落盘保留），证据里提示 logcat 覆盖不全
+            self._note_evidence_flag("reboot_in_window")
             self._adb_run(["reboot"], adb_timeout, action)
             # 等设备重新上线,再等开机完成
             self._adb_run(["wait-for-device"], reboot_timeout, action)
@@ -2383,6 +2474,9 @@ class TestRunner:
                  "-c", "android.intent.category.LAUNCHER", package],
                 adb_timeout, action,
             )
+
+        # Crash 证据：运行期登记被测包（force-stop 前，启动失败也算被测对象）
+        self._note_evidence_package(package, "launch")
 
         # 冷启动：先杀掉（含后台 task 栈），避免回到上一条用例留下的子页面
         self._adb_run(["shell", "am", "force-stop", package], adb_timeout, action)
@@ -3358,10 +3452,42 @@ class TestRunner:
                 "未安装时仅 @adb: 直通步骤与 @adb: 命令断言可执行。"
             )
 
+        handle = self._install_agent_hooks(timeout)
+        try:
+            return self._run_agent_thread(action, timeout, handle)
+        finally:
+            if handle is not None:
+                handle.close()
+
+    def _install_agent_hooks(self, timeout: int) -> agent_hooks.AgentHookHandle | None:
+        """按当前步骤会话给 agent 装 Tap Guard / 早停代理；不可挂接或失败返回 None。"""
+        session = getattr(self, "_agent_hook_session", None)
+        if session is None or not session.enabled:
+            return None
+        try:
+            if not agent_hooks._agent_supports_hooks(self.agent):
+                agent_hooks.note_unhookable_once()
+                return None
+            handle = agent_hooks.AgentHookHandle(
+                self.agent, session, timeout,
+                dump=self._tap_guard_dump,
+                probe=self._early_stop_probe_bounded,
+                note_package=self._note_evidence_package,
+            )
+            return handle if handle.install() else None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("安装 Agent 旁路代理失败，本步按未启用执行: %s", exc)
+            return None
+
+    def _run_agent_thread(
+        self, action: str, timeout: int, handle: agent_hooks.AgentHookHandle | None
+    ) -> AgentResult:
         result_holder: list = []
         exception_holder: list[Exception] = []
 
         def _target() -> None:
+            if handle is not None:
+                handle.bind_current_thread()
             try:
                 res = self.agent.run(action)
                 result_holder.append(res)
@@ -3371,6 +3497,18 @@ class TestRunner:
         thread = threading.Thread(target=_target, daemon=True)
         thread.start()
         thread.join(timeout=timeout)
+        # 宽限补偿：hook 自身开销（dump / 限时探测）不挤占 Agent 的时间。
+        # 补偿总量受 HOOK_GRACE_CAP 准入约束，循环必然终止。
+        granted = 0.0
+        while thread.is_alive() and handle is not None:
+            extra = handle.spent() - granted
+            if extra < 0.05:
+                break
+            thread.join(timeout=extra)
+            granted += extra
+        # join 结束立刻关闭：之后的僵尸调用只透传（_record_timeout_diagnostics 内还会 join 1s）
+        if handle is not None:
+            handle.close()
 
         if thread.is_alive():
             # 需求 18.5-18.8：记录超时现场 + 清理尝试 + 分类（线程仍活/已停）。
@@ -3463,6 +3601,501 @@ class TestRunner:
             "cleanup_duration": cleanup_duration,
             "timeout_seconds": timeout,
         }
+
+    # ---------------------------------------------------------------------------
+    # Agent 执行旁路：Tap Guard / Early Stop（逻辑在 agent_hooks，这里只做胶水）
+    # ---------------------------------------------------------------------------
+
+    @staticmethod
+    def _agent_hook_config() -> agent_hooks.HookConfig:
+        """按环境变量构造会话配置快照（每步读取一次，见 design §3.4）。"""
+        return agent_hooks.HookConfig(
+            mismatch=_env_bool("AUTOGLM_AGENT_TAP_GUARD_MISMATCH", True),
+            max_blocks=_env_int("AUTOGLM_AGENT_TAP_GUARD_MAX_BLOCKS", 2),
+            # 默认 5s：真机实测 Infinix X6878(volcano/Android 17) 单次 uiautomator dump 3.0–3.2s、
+            # 整段快照 3.3–4.0s，原默认 3s 每次都 dump_timeout，Tap Guard 形同关闭
+            dump_timeout=_env_int(
+                "AUTOGLM_AGENT_TAP_GUARD_DUMP_TIMEOUT", agent_hooks.DEFAULT_DUMP_TIMEOUT
+            ),
+            sysbar_top=_env_float("AUTOGLM_AGENT_TAP_GUARD_SYSBAR_TOP", 0.04),
+            sysbar_bottom=_env_float("AUTOGLM_AGENT_TAP_GUARD_SYSBAR_BOTTOM", 0.06),
+            min_conf=max(
+                _env_float("AUTOGLM_AGENT_EARLY_STOP_MIN_CONFIDENCE", 0.8),
+                MIN_BUSINESS_CONFIDENCE,
+            ),
+            max_probes=_env_int("AUTOGLM_AGENT_EARLY_STOP_MAX_PROBES", 2),
+            probe_cap=_env_int("AUTOGLM_AGENT_EARLY_STOP_PROBE_TIMEOUT", 8),
+            throttle_sec=_env_int("AUTOGLM_AGENT_EARLY_STOP_THROTTLE_SEC", 60),
+            settle_ms=_env_int("AUTOGLM_AGENT_EARLY_STOP_SETTLE_MS", 0),
+            grace_cap=_env_int("AUTOGLM_AGENT_HOOK_GRACE_CAP", 30),
+        )
+
+    def _create_agent_hook_session(
+        self, step: TestStep, contract: Any, exec_mode: str
+    ) -> agent_hooks.AgentHookSession | None:
+        """agent 模式且 action_type ∈ {agent, tap, swipe} 时按开关建会话；两项都关返回 None。"""
+        if exec_mode != "agent" or contract.action_type not in ("agent", "tap", "swipe"):
+            return None
+        tap_guard = _env_bool(
+            "AUTOGLM_AGENT_TAP_GUARD", bool(getattr(self.config, "agent_tap_guard", True))
+        )
+        early_stop = _env_bool(
+            "AUTOGLM_AGENT_EARLY_STOP", bool(getattr(self.config, "agent_early_stop", True))
+        )
+        if not tap_guard and not early_stop:
+            return None
+        cfg = self._agent_hook_config()
+        judge = contract.assertion_type
+        off_r: str | None = None
+        save_dir = None
+        if early_stop:
+            if not step.assertion:
+                off_r = "no_assertion"
+            elif judge not in ("visual", "cmd"):
+                off_r = "luma"
+            elif judge == "visual":
+                if self.assertion_checker is None or self.screenshot_manager is None:
+                    off_r = "no_judge"
+                else:
+                    save_dir = self._snapshot_save_dir()
+                    if save_dir is None:
+                        off_r = "no_judge"
+                if off_r is None:
+                    agent_client = _instance_attr(self.agent, "model_client")
+                    judge_client = getattr(self.assertion_checker, "_client", None)
+                    if agent_client is not None and judge_client is agent_client:
+                        _note_judge_is_agent_model_once()
+                        off_r = "judge_is_agent_model"
+            if off_r is None and not agent_hooks.is_single_action(step.action):
+                off_r = "multi_action"
+            if off_r is None and judge == "visual" and _assertion_mod.judge_throttled_within(
+                cfg.throttle_sec
+            ):
+                off_r = "judge_rate_limited"
+        return agent_hooks.AgentHookSession(
+            step=step, action=step.action, assertion=step.assertion, assertion_type=judge,
+            cfg=cfg, tap_guard=tap_guard, early_stop=early_stop and off_r is None,
+            early_stop_off_r=off_r, judge=judge, save_dir=save_dir,
+        )
+
+    def _snapshot_save_dir(self) -> Any | None:
+        """会话创建时快照截图目录；截图管理器不支持 current_save_dir 时返回 None。"""
+        fn = getattr(self.screenshot_manager, "current_save_dir", None)
+        if not callable(fn):
+            return None
+        try:
+            return fn()
+        except Exception:  # noqa: BLE001
+            logger.debug("current_save_dir() 失败，早停视觉探测不可用", exc_info=True)
+            return None
+
+    def _tap_guard_dump(
+        self, first_in_session: bool, session: agent_hooks.AgentHookSession | None = None
+    ) -> agent_hooks.TapGuardSnapshot:
+        """一次 adb shell 拿到 [wm size] / 输入法状态 / 控件树（段间 __TG_SEP__ 分隔）。
+
+        每次用唯一文件 /sdcard/_tapguard_<seq>.xml：上一次被超时打断、事后才在设备端
+        写完的 dump 不会被这次 cat 读到。设备端用 toybox ``timeout`` 包 uiautomator，
+        避免主机侧超时后孤儿进程占着 UiAutomation 连接。
+        """
+        session = session or getattr(self, "_agent_hook_session", None)
+        dump_timeout = (session.cfg.dump_timeout if session is not None
+                        else agent_hooks.DEFAULT_DUMP_TIMEOUT)
+        sep = agent_hooks.TG_SEP
+        remote = f"/sdcard/_tapguard_{next(self._hook_seq)}.xml"
+        parts: list[str] = []
+        if first_in_session:
+            parts.append(
+                "wm size; command -v timeout >/dev/null 2>&1 && echo __TG_TO=1 || echo __TG_TO=0"
+            )
+            parts.append(f"echo {sep}")
+        parts.append(
+            "dumpsys input_method | grep -m 1 -E "
+            "'mInputShown=|mIsInputViewShown=|isInputViewShown='"
+        )
+        parts.append(f"echo {sep}")
+        if first_in_session:
+            parts.append("rm -f /sdcard/_tapguard_*.xml /sdcard/_es_*.png")
+            parts.append(
+                f'if command -v timeout >/dev/null 2>&1; then T="timeout {dump_timeout}"; '
+                f'else T=""; fi'
+            )
+            dump_cmd = f"$T uiautomator dump {remote}"
+        else:
+            avail = bool(session.timeout_avail) if session is not None else False
+            prefix = f"timeout {dump_timeout} " if avail else ""
+            dump_cmd = f"{prefix}uiautomator dump {remote}"
+        parts.append(f"rm -f {remote}")
+        parts.append(f"{dump_cmd} >/dev/null 2>&1 && cat {remote}")
+        parts.append(f"rm -f {remote}")
+        out = self._adb_run(["shell", "; ".join(parts)], dump_timeout, "tap_guard")
+        segs = (out or "").split(sep)
+        wm_raw: str | None = None
+        timeout_avail: bool | None = None
+        if first_in_session:
+            head = segs.pop(0) if segs else ""
+            if "__TG_TO=1" in head:
+                timeout_avail = True
+            elif "__TG_TO=0" in head:
+                timeout_avail = False
+            wm_raw = "\n".join(
+                ln for ln in head.splitlines() if not ln.strip().startswith("__TG_TO=")
+            )
+        ime_raw = segs[0].strip() if len(segs) >= 1 else ""
+        xml = segs[1].strip() if len(segs) >= 2 else ""
+        return agent_hooks.TapGuardSnapshot(
+            wm_size_raw=wm_raw, ime_raw=ime_raw, xml=xml, timeout_avail=timeout_avail,
+        )
+
+    def _early_stop_probe(
+        self, session: agent_hooks.AgentHookSession, n: int, seq: int | None = None
+    ) -> agent_hooks.ProbeResult:
+        """只读探测本步断言是否已成立（不改步骤状态；截图不进 StepResult.screenshots）。"""
+        cfg = session.cfg
+        step = session.step
+        if cfg.settle_ms > 0:
+            time.sleep(cfg.settle_ms / 1000)
+        shot_path: str | None = None
+        try:
+            if session.es_judge == "cmd":
+                ar = self._run_cmd_assertion(step, within_override=0.0)
+            else:
+                seq = seq if seq is not None else next(self._hook_seq)
+                shot = self.screenshot_manager.capture(
+                    f"early_stop_{n}", update_latest=False,
+                    remote_path=f"/sdcard/_es_{seq}.png", save_dir=session.save_dir,
+                )
+                shot_path = getattr(shot, "path", None)
+                b64 = getattr(shot, "base64_content", "") or ""
+                if not b64:
+                    agent_hooks._remove_quietly(shot_path)
+                    return agent_hooks.ProbeResult("unavailable", reason="empty_screenshot")
+                ar = self.assertion_checker.check(b64, step.assertion)
+        except AssertionCheckError as exc:
+            if _assertion_mod.is_rate_limit_text(str(exc)):
+                _assertion_mod.note_judge_throttled()
+            agent_hooks._remove_quietly(shot_path)
+            return agent_hooks.ProbeResult("unavailable", reason="judge_error")
+        except Exception as exc:  # noqa: BLE001 - 探测失败只是不早停
+            agent_hooks._remove_quietly(shot_path)
+            return agent_hooks.ProbeResult("unavailable", reason=type(exc).__name__)
+        conf = getattr(ar, "confidence", None)
+        passed = getattr(ar, "passed", None)
+        expl = str(getattr(ar, "explanation", "") or "")
+        valid_conf = (
+            isinstance(conf, (int, float)) and not isinstance(conf, bool)
+            and math.isfinite(conf) and 0.0 <= conf <= 1.0
+        )
+        if not valid_conf:
+            status = "inconclusive"
+        elif passed is True and conf >= cfg.min_conf:
+            status = "passed"
+        elif passed is False:
+            status = "failed"
+        else:
+            status = "inconclusive"
+        logger.debug("early_stop probe #%d: %s conf=%s | %s", n, status, conf, step.action[:30])
+        if status != "passed":
+            agent_hooks._remove_quietly(shot_path)
+            shot_path = None
+        return agent_hooks.ProbeResult(
+            status, passed=passed if isinstance(passed, bool) else None,
+            confidence=float(conf) if valid_conf else None, explanation=expl,
+            screenshot_path=shot_path,
+            shot_rel=self._relative_output_path(shot_path) if shot_path else None,
+        )
+
+    def _early_stop_probe_bounded(
+        self, handle: agent_hooks.AgentHookHandle, n: int
+    ) -> agent_hooks.ProbeResult:
+        """限时执行探测：daemon 线程 + join(PROBE_CAP)，耗时计入 hook_spent。
+
+        超时 → unavailable/probe_timeout，本会话停用后续探测；在途线程晚到的结果
+        写进它私有的 holder，没人再读，截图由该线程自行删除。
+        """
+        session = handle.session
+        cap = float(session.cfg.probe_cap)
+        seq = next(self._hook_seq)
+        holder: dict[str, Any] = {"res": None, "abandoned": False}
+        holder_lock = threading.Lock()
+
+        def _target() -> None:
+            try:
+                res = self._early_stop_probe(session, n, seq)
+            except Exception as exc:  # noqa: BLE001
+                res = agent_hooks.ProbeResult("unavailable", reason=type(exc).__name__)
+            with holder_lock:
+                if holder["abandoned"]:
+                    agent_hooks._remove_quietly(res.screenshot_path)
+                    return
+                holder["res"] = res
+
+        t0 = time.monotonic()
+        thread = threading.Thread(target=_target, daemon=True)
+        thread.start()
+        thread.join(timeout=cap)
+        handle.add_spent(time.monotonic() - t0)
+        with holder_lock:
+            res = holder["res"]
+            if res is None:
+                holder["abandoned"] = True
+        if res is None:
+            handle.es_disable("probe_timeout")
+            return agent_hooks.ProbeResult("unavailable", reason="probe_timeout")
+        return res
+
+    def _relative_output_path(self, path: str | None) -> str | None:
+        """本地路径 → 相对输出目录的正斜杠路径；算不出时原样返回。"""
+        if not path:
+            return None
+        try:
+            rel = os.path.relpath(path, self.config.output_dir)
+        except (ValueError, TypeError):
+            return str(path).replace("\\", "/")
+        return rel.replace("\\", "/")
+
+    # ---- Crash/ANR 证据（design §4；逻辑在 crash_evidence 模块，这里只做胶水）----
+    def _note_evidence_package(self, pkg: str, source: str) -> None:
+        """登记被测包（来源：launch / agent_launch / foreground / crash_dialog）。
+
+        Agent 的 Launch 动作在 Agent 线程里回调本函数：ctx 只读一次到局部变量，
+        登记本身由 ctx.lock 保护；包名不合法（含 APP_PACKAGES 映射出的怪值）直接丢弃。
+        """
+        ctx = getattr(self, "_crash_ctx", None)
+        if ctx is None:
+            return
+        try:
+            ctx.note_package(pkg, source)
+        except Exception as exc:  # noqa: BLE001 - 登记是旁路
+            logger.debug("Crash 证据登记被测包失败: %s", exc)
+
+    def _note_evidence_flag(self, flag: str) -> None:
+        """给当前用例证据打标记（如 reboot_in_window）。"""
+        ctx = getattr(self, "_crash_ctx", None)
+        if ctx is None:
+            return
+        try:
+            ctx.note_flag(flag)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Crash 证据打标记失败: %s", exc)
+
+    def _crash_adb_capture(self, args: list[str], timeout: int, action: str) -> Any:
+        """证据采集用的 adb 读取（每次现取 self._adb_capture，测试以实例属性替换）。"""
+        return self._adb_capture(args, timeout, action)
+
+    def _begin_crash_evidence(self, case: TestCase, output_case_id: str) -> Any:
+        """前置门通过后建证据上下文并读起点时钟；开关关闭返回 None（零 adb 调用）。"""
+        if not _env_bool("AUTOGLM_CRASH_EVIDENCE", getattr(self.config, "crash_evidence", True)):
+            return None
+        try:
+            ctx = crash_evidence.CrashEvidenceContext(
+                case_id=case.id,
+                module=getattr(case, "module", "") or "",
+                output_case_id=output_case_id,
+                budget_total=_env_int(
+                    "AUTOGLM_CRASH_EVIDENCE_BUDGET_SEC", crash_evidence.DEFAULT_BUDGET_SEC
+                ),
+                start_grace=_env_int(
+                    "AUTOGLM_CRASH_EVIDENCE_START_GRACE_SEC", crash_evidence.DEFAULT_START_GRACE_SEC
+                ),
+            )
+            crash_evidence.begin(self._crash_adb_capture, ctx)
+            return ctx
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[%s] Crash 证据上下文创建失败（不影响结论）: %s", case.id, exc)
+            return None
+
+    def _finish_crash_evidence(self) -> dict[str, Any] | None:
+        """teardown 后对整个用例窗口做最终采集并落盘产物；永不抛异常。"""
+        ctx = self._crash_ctx
+        if ctx is None:
+            return None
+        try:
+            ev = crash_evidence.collect(self._crash_adb_capture, ctx, final=True)
+            out_dir = crash_evidence.evidence_dir(
+                self.config.output_dir, ctx.module, ctx.output_case_id
+            )
+            crash_evidence.write_artifacts(ev, out_dir, self.config.output_dir)
+            ev.pop("_raw", None)
+            return ev
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[%s] Crash 证据最终采集异常（不影响结论）: %s", ctx.case_id, exc)
+            return {"status": "failed", "reason": "internal_error", "events": [],
+                    "notes": [], "decisive": False, "window": {}}
+
+    def _crash_evidence_blocks_retry(self) -> bool:
+        """重试前预采集（一条用例最多一次）：命中判定性事件 → 不重试（D10）。"""
+        ctx = self._crash_ctx
+        if ctx is None or ctx.status == "failed" or ctx.pre_collected:
+            return False
+        ctx.pre_collected = True
+        try:
+            ev = crash_evidence.collect(self._crash_adb_capture, ctx, final=False)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[%s] Crash 证据预采集异常: %s", ctx.case_id, exc)
+            return False
+        decisive = [e for e in ev.get("events") or [] if e.get("decisive")]
+        if not decisive or ev.get("status") == "failed":
+            return False
+        ctx.pre_events = decisive
+        ctx.retry_blocked = True
+        logger.info("[%s] 首次尝试命中崩溃证据，不再重试: %s",
+                    ctx.case_id, crash_evidence.head_segment(decisive[0]))
+        return True
+
+    def _sample_foreground_for_evidence(self, result: StepResult) -> None:
+        """步末前台采样（§4.4）：登记 foreground / crash_dialog / SystemUI 来源的被测包。
+
+        `@adb:` / `@case:` 步骤不采样；单次 3s；连续 2 次失败或超时后本用例停采。
+        grep 无匹配时输出为空、退出码 0，不算失败。
+        """
+        ctx = self._crash_ctx
+        if ctx is None or ctx.status == "failed" or ctx.foreground_disabled:
+            return
+        if getattr(result, "action_kind", None) in ("adb", "case_ref", None):
+            return
+        try:
+            out = self._adb_run(
+                ["shell", crash_evidence.FOCUS_SHELL],
+                crash_evidence.FOCUS_TIMEOUT, crash_evidence.FOCUS_ACTION,
+            )
+        except Exception as exc:  # noqa: BLE001 - 采样失败只计数
+            ctx.fg_fail_streak += 1
+            if ctx.fg_fail_streak >= 2:
+                ctx.foreground_disabled = True
+                ctx.add_note("foreground_disabled")
+                logger.info("[%s] 前台采样连续失败，本用例停止采样: %s", ctx.case_id, exc)
+            return
+        ctx.fg_fail_streak = 0
+        # fail-open：解析/登记异常只告警，不影响步骤结论与用例执行
+        try:
+            pkg, source = crash_evidence.parse_focus(out)
+            if pkg and source:
+                self._note_evidence_package(pkg, source)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[%s] 前台采样解析/登记失败，已忽略: %s", ctx.case_id, exc)
+
+    @staticmethod
+    def _has_device_lost_error(result: CaseResult) -> bool:
+        for sr in result.step_results or []:
+            msg = (getattr(sr, "error_message", None) or "").lower()
+            if any(kw in msg for kw in crash_evidence.DEVICE_LOST_KEYWORDS):
+                return True
+        return False
+
+    def _build_crash_evidence_step(
+        self, ev: dict[str, Any], shot: str | None
+    ) -> tuple[StepResult, bool]:
+        """合成证据步骤（§4.5）；按 ≤1024B 阶梯裁剪：文案 120→80 → 清 screenshots → 丢 screenshot_path。"""
+        from autoglm_test.reporter import TestReporter
+
+        events = ev.get("events") or []
+        tps = ev.get("test_packages") or {}
+        decisive = [e for e in events if e.get("decisive")]
+        head = crash_evidence.redact(crash_evidence.head_segment(decisive[0]))
+        shots = [shot] if shot else []
+        ladder = ((120, shots, shot), (80, shots, shot), (80, [], shot), (80, [], None))
+        sr: StepResult | None = None
+        for stage, (limit, step_shots, shot_path) in enumerate(ladder):
+            sr = StepResult(
+                step=TestStep(
+                    action=crash_evidence.SYNTHETIC_ACTION,
+                    assertion=crash_evidence.SYNTHETIC_ASSERTION,
+                    screenshot_after=False,
+                ),
+                status=StepStatus.FAILED,
+                duration=float(ev.get("duration") or 0.0),
+                agent_steps=0,
+                assert_result=AssertResult(
+                    passed=False,
+                    assertion=crash_evidence.SYNTHETIC_ASSERTION,
+                    explanation=crash_evidence.build_explanation(events, limit, tps),
+                    confidence=1.0,
+                    screenshot_path=shot_path,
+                ),
+                error_message=head,
+                screenshots=list(step_shots),
+                metadata={"crash_evidence": {"synthetic": True}},
+                action_kind="observe",
+                assertion_kind="cmd",
+                executor=crash_evidence.SYNTHETIC_EXECUTOR,
+                judge="crash_evidence",
+            )
+            size = crash_evidence.compact_bytes(TestReporter._step_result_to_dict(sr))
+            if size <= crash_evidence.SYNTHETIC_MAX_BYTES:
+                return sr, stage == 3 and shot is not None
+        return sr, shot is not None
+
+    def _apply_crash_evidence(self, result: CaseResult) -> CaseResult:
+        """把证据挂到 CaseResult；判定性事件 → 插入合成证据步骤并改判 FAILED。永不抛异常。
+
+        插入位置 = 第一个 FAILED/ERROR 步骤之前（插件只看第一个坏步骤），没有则追加到末尾。
+        不改判：采集 failed、clock_skew、SKIPPED、设备掉线类 ERROR。
+        """
+        ev = self._crash_evidence
+        if ev is None or result is None:
+            return result
+        try:
+            result.crash_evidence = ev
+            if not ev.get("decisive") or ev.get("status") == "failed":
+                return result
+            if (ev.get("window") or {}).get("clock_skew") or result.status == CaseStatus.SKIPPED:
+                return result
+            notes = ev.setdefault("notes", [])
+            if result.status == CaseStatus.ERROR and self._has_device_lost_error(result):
+                if "device_lost_no_override" not in notes:
+                    notes.append("device_lost_no_override")
+                return result
+            steps = list(result.step_results or [])
+            bad_idx = next(
+                (i for i, sr in enumerate(steps)
+                 if sr.status in (StepStatus.FAILED, StepStatus.ERROR)),
+                None,
+            )
+            shot = None
+            if bad_idx is not None and steps[bad_idx].screenshots:
+                shot = steps[bad_idx].screenshots[-1]
+            if shot is None:
+                shot = next((sr.screenshots[-1] for sr in reversed(steps) if sr.screenshots), None)
+            synth, dropped = self._build_crash_evidence_step(ev, shot)
+            if dropped and "synthetic_shot_dropped" not in notes:
+                notes.append("synthetic_shot_dropped")
+            if bad_idx is None:
+                new_steps = steps + [synth]
+            else:
+                new_steps = steps[:bad_idx] + [synth] + steps[bad_idx:]
+            ev["overridden"] = True
+            ev["original_status"] = result.status.value
+            logger.warning("[%s] 崩溃证据改判 FAILED（原 %s）: %s",
+                           result.case.id, result.status.value, synth.error_message)
+            return replace(result, status=CaseStatus.FAILED, step_results=new_steps,
+                           crash_evidence=ev)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Crash 证据改判异常，保持原结论: %s", exc)
+            result.crash_evidence = {"status": "failed", "reason": "internal_error",
+                                     "events": [], "notes": [], "decisive": False, "window": {}}
+            return result
+
+    def _trim_case_raw_data(self, result: CaseResult) -> CaseResult:
+        """raw_data 可变追加内容 ≤2KB/用例的唯一执行点（§4.7）：摘要 + 合成步骤之后的余量给 hook 明细。"""
+        try:
+            from autoglm_test.reporter import TestReporter
+
+            summary_b = 0
+            if getattr(result, "crash_evidence", None):
+                summary_b = crash_evidence.compact_bytes(
+                    crash_evidence.report_summary(result.crash_evidence)
+                )
+            synth_b = sum(
+                crash_evidence.compact_bytes(TestReporter._step_result_to_dict(sr))
+                for sr in result.step_results or []
+                if getattr(sr, "executor", None) == crash_evidence.SYNTHETIC_EXECUTOR
+            )
+            budget = max(0, crash_evidence.CASE_EXTRA_MAX_BYTES - summary_b - synth_b)
+            agent_hooks.trim_case_hook_metadata(result.step_results, budget)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("raw_data 预算裁剪失败（不影响结论）: %s", exc)
+        return result
 
     def _run_agent_single_step(self, action: str, timeout: int) -> AgentResult:
         """逐步回放模式：让 agent 看当前屏执行**一个**原子动作就返回（不自治多步）。
@@ -3727,6 +4360,23 @@ class TestRunner:
         return result
 
     def run_case(self, case: TestCase) -> CaseResult:
+        """执行单个测试用例（薄包装，实际流程见 ``_run_case_attempts``）。
+
+        包装层负责 Crash/ANR 证据的生命周期：``_crash_ctx`` 只在本次 run_case 内、
+        前置门通过后才非 None，``finally`` 一律清空（套件级步骤与下一条用例的门禁
+        步骤因此不会被采样）。``DeviceConnectionError`` 原样上抛（不采集）。
+        """
+        self._crash_ctx = None
+        self._crash_evidence = None
+        try:
+            result = self._run_case_attempts(case)
+            result = self._apply_crash_evidence(result)   # 永不抛；无证据时原样返回
+            return self._trim_case_raw_data(result)       # §4.7 预算分配；永不抛
+        finally:
+            self._crash_ctx = None
+            self._crash_evidence = None
+
+    def _run_case_attempts(self, case: TestCase) -> CaseResult:
         """执行单个测试用例。
 
         流程:
@@ -3781,6 +4431,7 @@ class TestRunner:
         started_at = datetime.now()
         step_results: list[StepResult] = []
         case_status = CaseStatus.PASSED
+        device_lost = False
 
         # 开始录屏（每个用例一段录屏）
         if self.screen_record_manager:
@@ -3808,6 +4459,9 @@ class TestRunner:
                     finished_at=datetime.now(),
                     skip_reason=skip_reason,
                 )
+
+            # 0.6 Crash/ANR 证据窗口起点：前置门通过后、setup 之前（开关关 → None，零采集）
+            self._crash_ctx = self._begin_crash_evidence(case, output_case_id)
 
             # 1. 执行用例级 setup
             # 带回 setup 步骤结果：失败时报告里要能看到是哪一步、报了什么错
@@ -3889,6 +4543,14 @@ class TestRunner:
                     "自然语言步骤需安装后才能执行",
                     case.id,
                 )
+            elif (
+                case_status != CaseStatus.PASSED
+                and self.config.max_retries > 0
+                and self._crash_evidence_blocks_retry()
+            ):
+                # 首次尝试已命中被测包/system_server 的确定性崩溃证据：重试只会掩盖它（D10），
+                # 保留首次尝试的 step_results，由 run_case 包装层改判。
+                pass
             elif case_status != CaseStatus.PASSED and self.config.max_retries > 0:
                 for _retry in range(self.config.max_retries):
                     # reset 失败不应掩盖原始失败原因（与本文件其余两处 reset 保持一致）
@@ -3961,7 +4623,8 @@ class TestRunner:
                         break
 
         except DeviceConnectionError:
-            # 需求 12.1: ADB 断连需要传播到 run_suite 处理
+            # 需求 12.1: ADB 断连需要传播到 run_suite 处理（设备已掉线，不再采集证据）
+            device_lost = True
             raise
 
         except Exception as exc:
@@ -3972,10 +4635,15 @@ class TestRunner:
             # 4. 始终执行 teardown (需求 5.3)
             self._run_teardown(case)
 
-            # 5. 停止录屏，根据用例结果决定是否保留
+            # 4.5 Crash/ANR 证据最终采集：teardown 之后、录屏 stop 之前（覆盖所有退出路径）
+            if not device_lost:
+                self._crash_evidence = self._finish_crash_evidence()
+            crash_decisive = bool(self._crash_evidence and self._crash_evidence.get("decisive"))
+
+            # 5. 停止录屏，根据用例结果决定是否保留（被测包崩溃的用例保留录屏）
             if self.screen_record_manager:
                 record_info = self.screen_record_manager.stop(
-                    passed=(case_status == CaseStatus.PASSED)
+                    passed=(case_status == CaseStatus.PASSED and not crash_decisive)
                 )
                 if record_info:
                     logger.info("录屏已保存: %s", record_info.path)

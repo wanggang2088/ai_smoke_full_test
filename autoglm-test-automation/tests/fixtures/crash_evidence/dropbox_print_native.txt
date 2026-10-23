@@ -1,0 +1,16 @@
+========================================
+2026-10-21 12:00:46 data_app_native_crash (text, 12000 bytes)
+Process: com.transsion.camera
+PID: 9800
+UID: 10088
+Package: com.transsion.camera v100 (1.0.0)
+Foreground: Yes
+Build: TECNO/demo:14/UP1A/1:user/release-keys
+
+*** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***
+Build fingerprint: 'TECNO/demo:14/UP1A/1:user/release-keys'
+Timestamp: 2026-10-21 12:00:44.123456789+0800
+pid: 9800, tid: 9801, name: RenderThread  >>> com.transsion.camera <<<
+signal 6 (SIGABRT), code -1 (SI_QUEUE), fault addr --------
+Abort message: 'FORTIFY: pthread_mutex_lock called on a destroyed mutex'
+========================================

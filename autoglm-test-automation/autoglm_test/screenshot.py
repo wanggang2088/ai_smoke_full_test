@@ -34,11 +34,24 @@ class ScreenshotManager:
         self._step_label = step_label
         self._module = module
 
-    def capture(self, label: str) -> Screenshot:
+    def capture(
+        self,
+        label: str,
+        *,
+        update_latest: bool = True,
+        remote_path: str | None = None,
+        save_dir: Path | str | None = None,
+    ) -> Screenshot:
         """捕获当前屏幕截图并保存。
 
         Args:
             label: 截图标签，用于文件名标识。
+            update_latest: 是否把本张记为 ``get_latest()``。旁路探测截图传 False，
+                避免正式断言拿到探测图。
+            remote_path: 设备端临时文件；None 时用默认 ``/sdcard/screenshot_tmp.png``。
+                并发截图（如超时后仍在途的探测）须用独立文件，避免互相覆盖/删除。
+            save_dir: 本地保存目录；None 时按 ``set_context`` 的当前上下文现算。
+                传入快照目录可避免在途截图落进下一条用例的目录。
 
         Returns:
             Screenshot 对象，包含路径、标签、时间戳和 base64 内容。
@@ -51,12 +64,15 @@ class ScreenshotManager:
         filename = f"{timestamp.strftime('%Y%m%d_%H%M%S')}_{safe_label}.png"
 
         # 构建存储目录：{output_dir}/screenshots/{case_id}/{step_label}/
-        save_dir = self._build_save_dir()
-        save_dir.mkdir(parents=True, exist_ok=True)
-        local_path = save_dir / filename
+        target_dir = Path(save_dir) if save_dir is not None else self._build_save_dir()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        local_path = target_dir / filename
 
-        # 通过 ADB 截图
-        self._adb_capture(str(local_path))
+        # 通过 ADB 截图（默认参数保持原调用形态，兼容只接收 local_path 的替身）
+        if remote_path is None:
+            self._adb_capture(str(local_path))
+        else:
+            self._adb_capture(str(local_path), remote_path=remote_path)
 
         # 读取文件并编码为 base64
         with open(local_path, "rb") as f:
@@ -68,12 +84,17 @@ class ScreenshotManager:
             timestamp=timestamp,
             base64_content=b64,
         )
-        self._latest = screenshot
+        if update_latest:
+            self._latest = screenshot
         return screenshot
 
     def get_latest(self) -> Screenshot | None:
         """返回最近一次捕获的截图。"""
         return self._latest
+
+    def current_save_dir(self) -> Path:
+        """返回按当前上下文计算的截图保存目录（不创建目录）。"""
+        return self._build_save_dir()
 
     # ------------------------------------------------------------------
     # 内部方法
@@ -97,13 +118,15 @@ class ScreenshotManager:
             cmd.extend(["-s", self._device_id])
         return cmd
 
-    def _adb_capture(self, local_path: str) -> None:
+    def _adb_capture(
+        self, local_path: str, remote_path: str = "/sdcard/screenshot_tmp.png"
+    ) -> None:
         """通过 ADB 截图并拉取到本地。
 
-        流程：adb shell screencap -p /sdcard/screenshot_tmp.png
-              adb pull /sdcard/screenshot_tmp.png <temp_path>  (短路径避免 260 字符限制)
+        流程：adb shell screencap -p <remote_path>（默认 /sdcard/screenshot_tmp.png）
+              adb pull <remote_path> <temp_path>  (短路径避免 260 字符限制)
               move temp_path → local_path
-              adb shell rm /sdcard/screenshot_tmp.png
+              adb shell rm <remote_path>
 
         Raises:
             DeviceConnectionError: ADB 命令执行失败时抛出。
@@ -111,7 +134,6 @@ class ScreenshotManager:
         import shutil
         import tempfile
 
-        remote_path = "/sdcard/screenshot_tmp.png"
         prefix = self._build_adb_prefix()
 
         # 使用临时文件避免 Windows 长路径问题（adb pull 不支持 >260 字符路径）

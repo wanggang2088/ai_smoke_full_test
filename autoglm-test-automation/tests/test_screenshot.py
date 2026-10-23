@@ -226,3 +226,67 @@ class TestDirectoryStructure:
         assert filename.endswith(".png")
         # 时间戳格式 YYYYMMDD_HHMMSS
         assert len(filename.split("_")) >= 3
+
+
+# ---------------------------------------------------------------------------
+# 旁路探测截图隔离参数（update_latest / remote_path / save_dir / current_save_dir）
+# ---------------------------------------------------------------------------
+
+def _fake_pull(*args, **kwargs):
+    cmd = args[0]
+    if "pull" in cmd:
+        local = cmd[-1]
+        Path(local).parent.mkdir(parents=True, exist_ok=True)
+        Path(local).write_bytes(PNG_BYTES)
+    return MagicMock(returncode=0)
+
+
+class TestCaptureIsolation:
+    @patch("autoglm_test.screenshot.subprocess.run")
+    def test_default_uses_fixed_remote_and_updates_latest(self, mock_run, manager):
+        mock_run.side_effect = _fake_pull
+        shot = manager.capture("default")
+        cmds = [c[0][0] for c in mock_run.call_args_list]
+        assert cmds[0][-1] == "/sdcard/screenshot_tmp.png"
+        assert "/sdcard/screenshot_tmp.png" in cmds[1]
+        assert cmds[2][-1] == "/sdcard/screenshot_tmp.png"
+        assert manager.get_latest() is shot
+
+    @patch("autoglm_test.screenshot.subprocess.run")
+    def test_update_latest_false_keeps_previous(self, mock_run, manager):
+        mock_run.side_effect = _fake_pull
+        first = manager.capture("first")
+        probe = manager.capture("probe", update_latest=False)
+        assert probe is not first
+        assert manager.get_latest() is first
+
+    @patch("autoglm_test.screenshot.subprocess.run")
+    def test_remote_path_and_save_dir_take_effect(self, mock_run, manager, tmp_path):
+        mock_run.side_effect = _fake_pull
+        manager.set_context(case_id="TC001", step_label="step_1")
+        snap = tmp_path / "snap_dir"
+        shot = manager.capture(
+            "early_stop_1", remote_path="/sdcard/_es_7.png", save_dir=snap,
+        )
+        cmds = [c[0][0] for c in mock_run.call_args_list]
+        assert cmds[0][-1] == "/sdcard/_es_7.png"
+        assert "/sdcard/_es_7.png" in cmds[1]
+        assert cmds[2][-1] == "/sdcard/_es_7.png"
+        assert Path(shot.path).parent == snap
+
+    def test_default_call_shape_compatible_with_single_arg_stub(self, manager):
+        calls = []
+        manager._adb_capture = lambda local: (
+            calls.append(local), Path(local).write_bytes(PNG_BYTES),
+        )
+        manager.capture("stubbed")
+        assert len(calls) == 1
+
+    def test_current_save_dir_follows_context(self, manager, tmp_output):
+        assert manager.current_save_dir() == Path(tmp_output) / "screenshots"
+        manager.set_context(case_id="TC001", step_label="step_1", module="mod")
+        d1 = manager.current_save_dir()
+        assert d1 == Path(tmp_output) / "screenshots" / "mod" / "TC001" / "step_1"
+        manager.set_context(case_id="TC002", step_label="step_2")
+        assert manager.current_save_dir() != d1
+        assert not d1.exists()  # 只计算、不创建

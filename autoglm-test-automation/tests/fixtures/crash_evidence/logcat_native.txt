@@ -1,0 +1,6 @@
+--------- beginning of crash
+1792555245.321  9876  9876 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***
+1792555245.321  9876  9876 F DEBUG   : Build fingerprint: 'TECNO/demo:14/UP1A/1:user/release-keys'
+1792555245.321  9876  9876 F DEBUG   : pid: 9800, tid: 9801, name: RenderThread  >>> com.transsion.camera <<<
+1792555245.321  9876  9876 F DEBUG   : signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0
+1792555245.321  9876  9876 F DEBUG   : Abort message: 'bad pointer'

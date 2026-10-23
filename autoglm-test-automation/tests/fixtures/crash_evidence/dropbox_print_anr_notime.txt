@@ -1,0 +1,11 @@
+========================================
+2026-10-21 12:00:05 data_app_anr (compressed text, 4000 bytes)
+Process: com.android.settings
+PID: 12345
+UID: 1000
+Package: com.android.settings v34 (14)
+Foreground: Yes
+Subject: Broadcast of Intent { act=android.intent.action.SCREEN_ON }
+
+(traces truncated)
+========================================

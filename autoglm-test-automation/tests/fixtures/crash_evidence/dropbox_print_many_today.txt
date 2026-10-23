@@ -1,0 +1,18 @@
+Drop box contents: 300 entries
+Max entries: 1000
+Searching for: 2026-10-21 12:00:41
+Searching for: data_app_anr
+
+========================================
+2026-10-21 12:00:41 data_app_anr (compressed text, 98000 bytes)
+Process: com.android.settings
+PID: 12345
+UID: 1000
+Package: com.android.settings v34 (14)
+Foreground: Yes
+Subject: Input dispatching timed out (Waited 5000ms for MotionEvent)
+
+----- pid 12345 at 2026-10-21 12:00:36.500000000+0800 -----
+Cmd line: com.android.settings
+"main" prio=5 tid=1 Native
+========================================

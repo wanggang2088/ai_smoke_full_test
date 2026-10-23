@@ -38,6 +38,11 @@
         .assertion-failed { background: #ffebee; border-left: 3px solid #f44336; }
         .screenshot-img { max-width: 400px; margin-top: 8px; border: 1px solid #ddd; border-radius: 4px; }
         .error-msg { color: #c62828; margin-top: 6px; font-size: 0.9em; }
+        .crash-flag { color: #c62828; font-weight: 600; }
+        .crash-evidence { margin: 12px 0; padding: 10px; background: #fff8f8; border-left: 3px solid #f44336; font-size: 0.9em; }
+        .crash-table { border-collapse: collapse; width: 100%; margin: 6px 0; }
+        .crash-table th, .crash-table td { border: 1px solid #eee; padding: 4px 6px; text-align: left; vertical-align: top; }
+        .crash-evidence pre { white-space: pre-wrap; word-break: break-all; background: #f7f7f7; padding: 6px; max-height: 360px; overflow: auto; }
     </style>
 </head>
 <body>
@@ -64,12 +69,35 @@
             <span class="case-name">{% if case.case.module %}[{{ case.case.module }}] {% endif %}{{ case.case.name }} ({{ case.case.id }})</span>
             <div class="case-meta">
                 <span>{{ "%.2f"|format(case.duration) }}s</span>
+                {% if case.crash_evidence is mapping and case.crash_evidence.decisive %}<span class="crash-flag">💥 崩溃改判</span>{% endif %}
                 <span class="status status-{{ case.status.value }}">{{ case.status.value }}</span>
             </div>
         </div>
         <div class="case-details" style="display: none;">
             {% if case.skip_reason %}
             <p>跳过原因: {{ case.skip_reason }}</p>
+            {% endif %}
+            {% set ce = case.crash_evidence %}
+            {% if ce is mapping and (ce.events or ce.status in ['partial', 'failed']) %}
+            <div class="crash-evidence">
+                <p><strong>崩溃/ANR 证据</strong>（采集 {{ ce.status }}{% if ce.reason %}: {{ ce.reason }}{% endif %}{% if ce.notes %}；{{ ce.notes|join(', ') }}{% endif %}）</p>
+                {% if ce.events %}
+                <table class="crash-table">
+                    <tr><th>类型</th><th>包</th><th>时间</th><th>摘要</th><th>来源</th><th>判定</th></tr>
+                    {% for ev in ce.events %}
+                    <tr>
+                        <td>{{ ev.type }}</td><td>{{ ev.package or ev.process or '' }}</td>
+                        <td>{{ ev.time_iso or '' }}</td><td>{{ ev.summary }}</td>
+                        <td>{{ (ev.source or [])|join(', ') }}</td>
+                        <td>{{ '判定性' if ev.decisive else ('被测包' if ev.is_test_package else '仅记录') }}{% if ev.nd %}（{{ ev.nd }}）{% endif %}</td>
+                    </tr>
+                    {% endfor %}
+                </table>
+                {% endif %}
+                {% for sn in ce.snippets or [] %}
+                <details><summary>{{ sn.title }}</summary><pre>{{ sn.text }}</pre></details>
+                {% endfor %}
+            </div>
             {% endif %}
             {% for sr in case.step_results %}
             <div class="step">
@@ -78,6 +106,8 @@
                     <span class="status status-{{ sr.status.value }}">{{ sr.status.value }}</span>
                     <span>耗时: {{ "%.2f"|format(sr.duration) }}s</span>
                     <span>Agent 步数: {{ sr.agent_steps }}</span>
+                    {% if sr.tap_guard_blocked and sr.tap_guard_blocked > 0 %}<span>点击拦截×{{ sr.tap_guard_blocked }}</span>{% endif %}
+                    {% if sr.early_stopped %}<span>点完即停</span>{% endif %}
                 </div>
                 {% if sr.error_message %}
                 <div class="error-msg">❌ {{ sr.error_message }}</div>

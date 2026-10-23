@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +24,8 @@ from autoglm_test.models import (
     TestCase,
     TestStep,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class TestReporter:
@@ -131,7 +134,27 @@ class TestReporter:
                 TestReporter._step_result_to_dict(sr)
                 for sr in case_result.step_results
             ],
+            # Crash/ANR 证据摘要：恒定输出（未采集/开关关闭为 null）；≤768B、不含日志片段，
+            # artifact 为相对 report.json 所在目录的正斜杠路径（完整证据在该产物文件里）。
+            "crash_evidence": TestReporter._crash_evidence_summary(case_result),
         }
+
+    @staticmethod
+    def _crash_evidence_summary(case_result: CaseResult) -> dict | None:
+        evidence = getattr(case_result, "crash_evidence", None)
+        if not isinstance(evidence, dict):
+            return None
+        # 兜底：摘要生成失败不能拖垮整份 report.json，降级为与"无证据"相同的 null
+        try:
+            from autoglm_test.crash_evidence import report_summary
+
+            return report_summary(evidence)
+        except Exception as exc:  # noqa: BLE001 - 报告生成必须 fail-open
+            logger.warning(
+                "[%s] crash_evidence 摘要生成失败，降级为 null: %s",
+                getattr(getattr(case_result, "case", None), "id", "?"), exc,
+            )
+            return None
 
     @staticmethod
     def _case_meta_to_dict(case: TestCase) -> dict:
@@ -186,6 +209,9 @@ class TestReporter:
             "executor": getattr(step_result, "executor", None),
             "judge": getattr(step_result, "judge", None),
             "fallback_used": bool(getattr(step_result, "fallback_used", False)),
+            # Agent 执行旁路（Tap Guard / Early Stop）：恒定输出，明细在 metadata 子键
+            "tap_guard_blocked": int(getattr(step_result, "tap_guard_blocked", 0) or 0),
+            "early_stopped": bool(getattr(step_result, "early_stopped", False)),
         }
         if step_result.assert_result is not None:
             result["assert_result"] = {

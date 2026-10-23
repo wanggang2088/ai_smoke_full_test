@@ -1,0 +1,4 @@
+--------- beginning of crash
+1792555250.000  1500  1530 E AndroidRuntime: *** FATAL EXCEPTION IN SYSTEM PROCESS: android.bg
+1792555250.000  1500  1530 E AndroidRuntime: java.lang.IllegalStateException: system boom
+1792555250.000  1500  1530 E AndroidRuntime: 	at com.android.server.Foo.bar(Foo.java:1)

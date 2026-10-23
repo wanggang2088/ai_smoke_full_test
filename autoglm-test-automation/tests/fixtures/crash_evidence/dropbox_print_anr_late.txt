@@ -1,0 +1,15 @@
+========================================
+2026-10-21 12:00:05 data_app_anr (compressed text, 88000 bytes)
+Process: com.android.settings
+PID: 12345
+UID: 1000
+Package: com.android.settings v34 (14)
+Foreground: Yes
+Subject: Input dispatching timed out (previous case)
+
+----- pid 12345 at 2026-10-21 11:59:50.000000000+0800 -----
+Cmd line: com.android.settings
+
+"main" prio=5 tid=1 Blocked
+----- end 12345 -----
+========================================

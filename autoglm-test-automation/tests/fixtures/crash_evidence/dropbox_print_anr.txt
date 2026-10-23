@@ -1,0 +1,29 @@
+Drop box contents: 120 entries
+Max entries: 1000
+Searching for: 2026-10-21 12:00:41
+Searching for: data_app_anr
+
+========================================
+2026-10-21 12:00:41 data_app_anr (compressed text, 98000 bytes)
+Process: com.android.settings
+PID: 12345
+UID: 1000
+Flags: 0x38c8be45
+Package: com.android.settings v34 (14)
+Foreground: Yes
+Activity: com.android.settings/.SubSettings
+Subject: Input dispatching timed out (8f2a1b com.android.settings/com.android.settings.SubSettings is not responding. Waited 5000ms for FocusEvent(hasFocus=false))
+Build: TECNO/demo:14/UP1A/1:user/release-keys
+Loading-Progress: 1.0
+
+CPU usage from 0ms to 5000ms later (2026-10-21 12:00:30.000 to 2026-10-21 12:00:35.000):
+  45% 12345/com.android.settings: 40% user + 5% kernel
+
+----- pid 12345 at 2026-10-21 12:00:35.123456789+0800 -----
+Cmd line: com.android.settings
+
+"main" prio=5 tid=1 Blocked
+  at com.android.settings.Foo.bar(Foo.java:10)
+
+----- end 12345 -----
+========================================

@@ -73,6 +73,32 @@ _RETRYABLE_HINTS = (
     "too many requests", "overload", "503", "502", "504", "timeout", "timed out",
 )
 
+# ---- 裁判限流标记（供 Agent 旁路探测熔断，不影响正式断言的重试与判定）----
+# 只取 _RETRYABLE_HINTS 中的限流子集：5xx 与超时不算限流。
+_RATE_LIMIT_HINTS = ("429", "1305", "访问量过大", "rate limit", "ratelimit", "too many requests")
+# 最近一次观察到裁判限流的 time.monotonic()；None 表示进程内未见过。赋值即原子，无需加锁。
+_last_throttle_at: float | None = None
+
+
+def is_rate_limit_text(s: str) -> bool:
+    """文本是否表现为裁判限流（429 / 智谱 1305 / 访问量过大 / rate limit 等）。"""
+    text = str(s or "").lower()
+    return any(h in text for h in _RATE_LIMIT_HINTS)
+
+
+def note_judge_throttled() -> None:
+    """记录一次裁判限流（进程内共享）。"""
+    global _last_throttle_at
+    _last_throttle_at = time.monotonic()
+
+
+def judge_throttled_within(sec: float) -> bool:
+    """最近 ``sec`` 秒内是否出现过裁判限流。"""
+    at = _last_throttle_at
+    if at is None:
+        return False
+    return (time.monotonic() - at) < float(sec)
+
 
 class EmptyJudgeResponse(Exception):
     """裁判模型返回空内容（content 与 reasoning_content 均为空）。
@@ -470,6 +496,8 @@ class VisionJudgeClient:
 
                 return _JudgeResponse(str(content))
             except Exception as exc:  # noqa: BLE001 - 统一判定是否可重试
+                if is_rate_limit_text(str(exc)):
+                    note_judge_throttled()
                 last_exc = exc
                 if attempt < self.max_retries and _is_retryable_error(exc):
                     if isinstance(exc, TruncatedJudgeResponse):

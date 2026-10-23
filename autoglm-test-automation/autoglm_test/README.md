@@ -241,6 +241,65 @@ py -m autoglm_test run <suite_path> [options]
 | PhoneAgent 步数超限 | 当前步骤标记 ERROR，记录"操作步数超限" |
 | 步骤超时 | 终止步骤，标记 ERROR |
 
+## 点击前校验 / 点完即停 / 崩溃证据配置
+
+三项能力默认开启，都是挂在执行链路外侧的旁路：自身出错即退回原行为，不新增失败来源。
+主开关 = `RunnerConfig` 字段默认值 + 运行时环境变量覆盖（**环境变量优先**，每步 / 每用例读取一次），
+插件不传这些字段时默认值即线上行为。调优参数只走环境变量。
+
+| 名称 | 类型 / 默认 | 作用 |
+|------|-------------|------|
+| `RunnerConfig.agent_tap_guard` / `AUTOGLM_AGENT_TAP_GUARD` | bool / `True` | 点击前校验（Tap Guard）主开关：Agent 每次 Tap / Double Tap 前只读 dump 控件树，近失点空或点错目标时拦下并把提示回灌给模型 |
+| `AUTOGLM_AGENT_TAP_GUARD_MISMATCH` | bool / `True` | 规则 (b)「点错目标」的独立开关（误判风险高于规则 (a) 近失点空） |
+| `AUTOGLM_AGENT_TAP_GUARD_MAX_BLOCKS` | int / `2` | 单步最多拦截次数，超出后放行 |
+| `AUTOGLM_AGENT_TAP_GUARD_DUMP_TIMEOUT` | int 秒 / `5` | 单次控件树快照（含 `uiautomator dump`）超时，超时即放行。真机实测 dump 3.0–3.2s、整段 3.3–4.0s，低于 4 会几乎每次 `dump_timeout` |
+| `AUTOGLM_AGENT_TAP_GUARD_SYSBAR_TOP` / `AUTOGLM_AGENT_TAP_GUARD_SYSBAR_BOTTOM` | float / `0.04`、`0.06` | 系统栏放行带（按长边比例）；(0,1) 外回退默认 |
+| `RunnerConfig.agent_early_stop` / `AUTOGLM_AGENT_EARLY_STOP` | bool / `True` | 点完即停（Early Stop）主开关：Agent 每个动作后用本步断言只读探测，目标态已满足即结束本步 |
+| `AUTOGLM_AGENT_EARLY_STOP_MIN_CONFIDENCE` | float / `0.8` | 触发早停的最低置信度；(0,1) 外回退默认，且不低于业务门槛 0.6 |
+| `AUTOGLM_AGENT_EARLY_STOP_MAX_PROBES` | int / `2` | 每步额外裁判调用上限 |
+| `AUTOGLM_AGENT_EARLY_STOP_PROBE_TIMEOUT` | int 秒 / `8` | 单次探测封顶 |
+| `AUTOGLM_AGENT_EARLY_STOP_THROTTLE_SEC` | int 秒 / `60` | 限流熔断窗口：窗口内出现过 429 就不做视觉探测 |
+| `AUTOGLM_AGENT_EARLY_STOP_SETTLE_MS` | int 毫秒 / `0` | 探测前额外等待（tap 自带 1s 延迟） |
+| `AUTOGLM_AGENT_HOOK_GRACE_CAP` | int 秒 / `30` | 单次 Agent 调用内校验 / 探测开销的补偿上限；超出后不再做新的校验 / 探测 |
+| `RunnerConfig.crash_evidence` / `AUTOGLM_CRASH_EVIDENCE` | bool / `True` | 崩溃证据主开关：用例结束后只读采集 `logcat -b crash` 与 `dumpsys dropbox`，被测包 / system_server 有判定性 crash / ANR 时改判 FAILED。**不执行 `logcat -c`** |
+| `AUTOGLM_CRASH_EVIDENCE_BUDGET_SEC` | int 秒 / `20` | 单用例采集总预算（重试前预采集与最终采集共享） |
+| `AUTOGLM_CRASH_EVIDENCE_START_GRACE_SEC` | int 秒 / `20` | 窗口起点后的宽限期：只有 dropbox 头行时间的 ANR / native 事件落在其中时不作判定依据 |
+
+> **整数参数不接受 0**：上表 int 类参数对 `0` 与负数一律回退默认值、不告警，
+> 例如 `AUTOGLM_AGENT_EARLY_STOP_MAX_PROBES=0` **不会**关闭早停。
+> 关闭请用主开关 `AUTOGLM_AGENT_TAP_GUARD=0` / `AUTOGLM_AGENT_EARLY_STOP=0` / `AUTOGLM_CRASH_EVIDENCE=0`，
+> 规则 (b) 用 `AUTOGLM_AGENT_TAP_GUARD_MISMATCH=0`。（`SETTLE_MS` 默认就是 0，写 0 等于默认。）
+
+### report.json 中的附加键
+
+**步骤级**（每个步骤恒定输出扁平键，与 `fallback_used` 同写法）：
+
+- `tap_guard_blocked: int` —— 本步实际拦下的点击次数（不含预算耗尽后放行）；
+- `early_stopped: bool` —— 本步是否触发点完即停。
+
+明细在 `metadata` 中，只在"有事可记"时写入，普通步骤 `metadata` 保持原值：
+
+| 子键 | 键 | 含义 |
+|------|----|------|
+| `metadata.tap_guard` | `n` / `blk` / `skip` / `exh` | 进入校验的点击数 / 实际拦下数 / fail-open 跳过数 / 预算耗尽放行数 |
+| | `skip_r` | 跳过原因计数，如 `{"dump_timeout": 1}` |
+| | `ev` | ≤2 条事件：`v`（`blocked`/`budget_exhausted`/`skipped`）、`r`（原因码，如 `near_miss`/`target_mismatch`）、`rel`（点击千分比坐标）、`hint`（提示目标中心千分比或 null）、`lbl`（≤20 字标签）、`note`（提示是否已回灌） |
+| `metadata.early_stop` | `on` / `off_r` | 是否开启 / 停用原因（如 `multi_action`、`judge_rate_limited`、`probe_timeout`；未停用为 null） |
+| | `judge` / `probes` / `hit` | 裁判类型 `visual`/`cmd` / 实际探测次数 / 是否触发早停 |
+| | `at` / `conf` / `expl` / `shot` | 仅 `hit` 时：第几个动作后触发 / 置信度 / ≤60 字解释 / 探测截图相对路径 |
+| | `skip_r` | 单次探测被跳过的原因计数（`low_budget` / `judge_rate_limited`） |
+
+**用例级** `crash_evidence`：恒有该键，开关关闭或未采集时为 `null`；否则为 ≤768 字节的摘要（不含日志片段），
+主要字段：`status`（`ok`/`partial`/`failed`）、`reason`、`window{start,end,clock_skew}`、
+`test_packages{包名: [来源]}`、`event_count`、`decisive`、`overridden`、`original_status`、`retry_blocked`、
+`events[≤3]{type,package,process,time,summary,source,foreground,is_test_package,decisive}`、
+`artifact`（相对 `report.json` 所在目录的正斜杠路径，指向 `evidence/crash_evidence.json`）、`truncated`、`notes`。
+完整证据与脱敏后的原始日志在用例截图目录同级的 `evidence/crash_evidence.json`、`evidence/crash_raw.txt`。
+
+**改判用例**会在第一个坏步骤前多一条合成步骤：`action` 为 `[框架] 崩溃/ANR 证据检查`、`executor == "crash_evidence"`、
+`assert_result.confidence == 1.0`、`error_message` 以 `CRASH_DETECTED:` 开头，并携带被顶替步骤的最后一张截图。
+用例级 `status` 仍只用 `failed`，插件现有归因得到 `business_failed`。
+
 ## 测试报告
 
 执行完成后在输出目录生成：

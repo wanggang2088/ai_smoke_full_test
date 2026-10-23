@@ -1,0 +1,26 @@
+UI hierchary dumped to: /sdcard/_tapguard_1.xml
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+<node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.android.settings" content-desc="" clickable="false" focusable="false" scrollable="false" long-clickable="false" checkable="false" bounds="[0,0][1080,2400]">
+  <node index="0" text="" resource-id="com.android.settings:id/toolbar" class="android.view.ViewGroup" package="com.android.settings" content-desc="" clickable="false" focusable="false" scrollable="false" long-clickable="false" checkable="false" bounds="[0,96][1080,264]">
+    <node index="0" text="" resource-id="" class="android.widget.ImageButton" package="com.android.settings" content-desc="Navigate up" clickable="true" focusable="true" scrollable="false" long-clickable="false" checkable="false" bounds="[0,120][120,240]" />
+    <node index="1" text="Apps" resource-id="com.android.settings:id/title" class="android.widget.TextView" package="com.android.settings" content-desc="" clickable="false" focusable="false" scrollable="false" long-clickable="false" checkable="false" bounds="[150,130][450,230]" />
+    <node index="2" text="" resource-id="com.android.settings:id/sort_btn" class="android.widget.ImageButton" package="com.android.settings" content-desc="Sort by" clickable="true" focusable="true" scrollable="false" long-clickable="false" checkable="false" bounds="[900,120][1040,240]" />
+  </node>
+  <node index="1" text="" resource-id="com.android.settings:id/recycler_view" class="androidx.recyclerview.widget.RecyclerView" package="com.android.settings" content-desc="" clickable="false" focusable="true" scrollable="true" long-clickable="false" checkable="false" bounds="[0,340][1080,2256]">
+    <node index="0" text="" resource-id="" class="android.widget.LinearLayout" package="com.android.settings" content-desc="" clickable="true" focusable="true" scrollable="false" long-clickable="false" checkable="false" bounds="[0,340][1080,490]">
+      <node index="0" text="Wi-Fi" resource-id="android:id/title" class="android.widget.TextView" package="com.android.settings" content-desc="" clickable="false" focusable="false" scrollable="false" long-clickable="false" checkable="false" bounds="[48,380][500,450]" />
+    </node>
+    <node index="1" text="" resource-id="" class="android.widget.LinearLayout" package="com.android.settings" content-desc="" clickable="true" focusable="true" scrollable="false" long-clickable="false" checkable="false" bounds="[0,490][1080,640]">
+      <node index="0" text="Bluetooth" resource-id="android:id/title" class="android.widget.TextView" package="com.android.settings" content-desc="" clickable="false" focusable="false" scrollable="false" long-clickable="false" checkable="false" bounds="[48,530][500,600]" />
+    </node>
+    <node index="2" text="" resource-id="com.android.settings:id/row_private_dns" class="android.widget.LinearLayout" package="com.android.settings" content-desc="" clickable="true" focusable="true" scrollable="false" long-clickable="false" checkable="false" bounds="[0,640][1080,790]">
+      <node index="0" text="Private DNS " resource-id="android:id/title" class="android.widget.TextView" package="com.android.settings" content-desc="" clickable="false" focusable="false" scrollable="false" long-clickable="false" checkable="false" bounds="[48,680][500,750]" />
+    </node>
+    <node index="3" text="" resource-id="" class="android.widget.LinearLayout" package="com.android.settings" content-desc="" clickable="true" focusable="true" scrollable="false" long-clickable="false" checkable="false" bounds="[0,790][1080,940]">
+      <node index="0" text="Display" resource-id="android:id/title" class="android.widget.TextView" package="com.android.settings" content-desc="" clickable="false" focusable="false" scrollable="false" long-clickable="false" checkable="false" bounds="[48,830][500,900]" />
+    </node>
+  </node>
+  <node index="2" text="" resource-id="com.android.settings:id/fab" class="android.widget.ImageButton" package="com.android.settings" content-desc="Add" clickable="true" focusable="true" scrollable="false" long-clickable="false" checkable="false" bounds="[880,2000][1040,2160]" />
+</node>
+</hierarchy>

@@ -18,6 +18,27 @@ def pytest_configure(config):
         "markers",
         "real_home_reset: 保留 case_home_reset 默认开启（要验归位确实被调用）",
     )
+    config.addinivalue_line(
+        "markers",
+        "real_crash_evidence: 保留 Crash/ANR 证据采集（不设 AUTOGLM_CRASH_EVIDENCE=0）",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _crash_evidence_default_off(request, monkeypatch):
+    """默认关闭 Crash/ANR 证据采集（AUTOGLM_CRASH_EVIDENCE=0）。
+
+    证据采集在 run_case 内会真调 adb（date / logcat / dumpsys dropbox / 前台采样），
+    存量 run_case / run_suite 测试大多没替换 _adb_capture，开着就会碰真机 adb。
+    与 test_runner.py 桩掉 _reset_to_home 同一先例。要验采集本身的测试用
+    ``@pytest.mark.real_crash_evidence`` 退出（delenv，回到 RunnerConfig 默认值）。
+    Tap Guard / Early Stop 不在这里关：存量 MagicMock agent 走自动降级，开关默认
+    开启时的兼容性由全量测试实际覆盖。
+    """
+    if "real_crash_evidence" in request.keywords:
+        monkeypatch.delenv("AUTOGLM_CRASH_EVIDENCE", raising=False)
+    else:
+        monkeypatch.setenv("AUTOGLM_CRASH_EVIDENCE", "0")
 
 from autoglm_test.models import (
     Priority,

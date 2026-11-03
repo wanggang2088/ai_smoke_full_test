@@ -582,6 +582,14 @@ def make_runner(tmp_path, agent, *, checker=None, shots=None, adb=None, **cfg) -
     return r
 
 
+def _no_tap_guard(handler) -> bool:
+    """run 期间只有常驻的停止标志代理（F2），其下直接是原始 handler，没有 Tap Guard 代理。"""
+    return (
+        isinstance(handler, agent_hooks._StopGuardActionHandler)
+        and isinstance(handler.__dict__["_inner"], FakeActionHandler)
+    )
+
+
 def _all_hook_meta(results) -> list[tuple[str, dict]]:
     out = []
     for res in results:
@@ -842,7 +850,7 @@ class TestScope:
         agent = SpyAgent([ON_ROW, finish()])
         r = make_runner(tmp_path, agent, agent_tap_guard=False, agent_early_stop=False)
         run_step(r, TestStep(action="点击排序", screenshot_after=False))
-        assert isinstance(agent.during[0], FakeActionHandler)
+        assert _no_tap_guard(agent.during[0])
 
         monkeypatch.setenv("AUTOGLM_AGENT_TAP_GUARD", "1")
         agent2 = SpyAgent([ON_ROW, finish()])
@@ -855,7 +863,7 @@ class TestScope:
         agent3 = SpyAgent([ON_ROW, finish()])
         r3 = make_runner(tmp_path, agent3)
         run_step(r3, TestStep(action="点击排序", screenshot_after=False))
-        assert isinstance(agent3.during[0], FakeActionHandler)
+        assert _no_tap_guard(agent3.during[0])
 
 
 class TestCompat:
@@ -935,7 +943,7 @@ class TestCompat:
         res = run_step(r, TestStep(action="点击排序", screenshot_after=False))
         assert seen["session"] is None
         assert res.status == StepStatus.PASSED
-        assert isinstance(agent.during[0], FakeActionHandler)
+        assert _no_tap_guard(agent.during[0])
         warns = [x for x in caplog.records if "会话创建失败" in x.getMessage()]
         assert len(warns) == 1
 
@@ -975,27 +983,32 @@ class TestTimeoutIsolation:
         monkeypatch.setattr(agent_hooks, "AgentHookHandle", _Spy)
         orig_diag = r._record_timeout_diagnostics
 
-        def diag(thread, timeout):
+        def diag(thread, timeout, **kw):
             order.append(("diag", handles[-1].closed))
-            return orig_diag(thread, timeout)
+            return orig_diag(thread, timeout, **kw)
 
+        # 停止等待压到 1s：僵尸线程卡在 gate 上，等待窗口内不会退出
+        monkeypatch.setenv("AUTOGLM_AGENT_STOP_WAIT", "1")
         r._record_timeout_diagnostics = diag
         res = run_step(r, TestStep(action="点击排序按钮", assertion="菜单可见", timeout=2))
         assert res.status == StepStatus.ERROR and res.error_message == "步骤执行超时"
         assert order == [("diag", True)]
-        assert isinstance(agent.action_handler, FakeActionHandler)
+        assert res.diagnostic["cancel_requested"] is True
+        assert res.diagnostic["thread_alive_after_cleanup"] is True
         dumps_before = len(r._fake_adb.dump_cmds)
         probes_before = checker.probe_calls
         latest_before = shots.get_latest()
         gate.set()
-        assert after_release.wait(5)
-        time.sleep(0.2)
+        time.sleep(0.5)
+        assert not after_release.is_set()                # 停止标志生效：僵尸线程不再进入下一轮
         assert len(r._fake_adb.dump_cmds) == dumps_before
         assert checker.probe_calls == probes_before
         assert shots.get_latest() is latest_before
-        assert (800, 180) in agent.action_handler.taps   # 僵尸线程的点击纯透传（未被拦）
+        assert (800, 180) not in agent.action_handler.taps   # 模型已返回也不再下发动作
         nxt = run_step(r, TestStep(action="点击", screenshot_after=False))
         assert nxt.tap_guard_blocked == 0 and "tap_guard" not in (nxt.metadata or {})
+        # 旧线程已退出 → 本次 run 结束后代理全部换回原对象
+        assert isinstance(agent.action_handler, FakeActionHandler)
 
 
     def test_a20_probe_timeout(self, tmp_path, monkeypatch):
@@ -1553,3 +1566,116 @@ class TestZKeyContract:
         assert session_to_metadata(s2) == {"early_stop": {
             "on": False, "off_r": "multi_action", "judge": "visual", "probes": 0, "hit": False,
             "skip_r": {}}}
+
+
+# ---------------------------------------------------------------------------
+# F2 超时停止标志 / F4 模型请求遥测
+# ---------------------------------------------------------------------------
+
+class TestStopFlag:
+    def test_timeout_stops_old_thread_at_next_round(self, tmp_path):
+        """超时置位 → 旧线程在下一轮模型请求前退出：不再调模型、不再点手机。"""
+        handler = FakeActionHandler(work_sec=1.5)
+        agent = FakePhoneAgent([ON_ROW, ON_ROW, ON_ROW, finish()], handler=handler)
+        r = make_runner(tmp_path, agent, agent_tap_guard=False, agent_early_stop=False)
+        res = run_step(r, TestStep(action="点击 Wi-Fi", timeout=1, screenshot_after=False))
+        assert res.status == StepStatus.ERROR and res.error_message == "步骤执行超时"
+        d = res.diagnostic
+        assert d["cancel_requested"] is True
+        assert d["thread_alive_after_cleanup"] is False          # 宽限内已退出
+        assert d["classification"] == "STEP_TIMEOUT_THREAD_STOPPED"
+        assert res.agent_steps == 1                               # F3：回填已走轮数
+        time.sleep(0.3)
+        assert len(agent.model_client.requests) == 1              # 没有第 2 次模型请求
+        assert len(handler.taps) == 1
+        # 无存活旧线程 → 代理已换回原对象
+        assert agent.action_handler is handler
+
+    def test_new_run_gets_fresh_flag(self, tmp_path, monkeypatch):
+        """上一步超时置位后，下一步（含重试）拿到新标志，不会被误停。"""
+        monkeypatch.setenv("AUTOGLM_AGENT_STOP_WAIT", "1")
+        gate = threading.Event()
+
+        def blocked():
+            gate.wait(5)
+            return ON_ROW
+
+        agent = FakePhoneAgent([blocked, ON_ROW, finish()])
+        r = make_runner(tmp_path, agent, agent_tap_guard=False, agent_early_stop=False)
+        first = run_step(r, TestStep(action="点击 Wi-Fi", timeout=1, screenshot_after=False))
+        assert first.status == StepStatus.ERROR
+        assert first.diagnostic["thread_alive_after_cleanup"] is True
+        assert first.diagnostic["model_request_in_flight"] is True   # 卡在模型请求里
+        gate.set()
+        time.sleep(0.3)
+        # 旧线程拿到响应后被拦住，没有下发 ON_ROW
+        assert agent.action_handler.taps == []
+        nxt = run_step(r, TestStep(action="点击 Wi-Fi", screenshot_after=False))
+        assert nxt.status == StepStatus.PASSED, nxt.error_message
+        assert agent.action_handler.taps == [(540, 415)]
+
+    def test_stop_guard_unit(self):
+        inner = FakeModelClient([ON_ROW])
+        agent = FakePhoneAgent(client=inner)
+        assert agent_hooks.install_stop_guard(agent, lambda: None)
+        ev = threading.Event()
+        agent_hooks.bind_stop_event(ev)
+        try:
+            agent.model_client.request([])
+            ev.set()
+            with pytest.raises(agent_hooks.AgentStopRequested):
+                agent.model_client.request([])
+            with pytest.raises(agent_hooks.AgentStopRequested):
+                agent.action_handler.execute(ON_ROW, W, H)
+        finally:
+            agent_hooks.bind_stop_event(None)
+        assert len(inner.requests) == 1
+        agent_hooks.uninstall_stop_guard(agent)
+        assert agent.model_client is inner
+
+
+class TestModelRequestTelemetry:
+    def test_requests_recorded_without_sensitive_content(self, tmp_path):
+        agent = FakePhoneAgent([ON_ROW, finish()])
+        agent.model_client.config = SimpleNamespace(
+            base_url="https://user:pw@open.bigmodel.cn/api/paas/v4", api_key="sk-SECRET")
+        r = make_runner(tmp_path, agent, agent_tap_guard=False, agent_early_stop=False)
+        res = run_step(r, TestStep(action="输入密码 hunter2", screenshot_after=False))
+        assert res.status == StepStatus.PASSED
+        tel = r.telemetry.to_dict()
+        reqs = tel["model_requests"]
+        assert len(reqs) == 2
+        for rec in reqs:
+            assert rec["in_flight"] is False and rec["error_type"] is None
+            assert rec["duration"] is not None and rec["duration"] >= 0
+            assert rec["host"] == "open.bigmodel.cn"
+        assert [p["phase"] for p in tel["phases"]].count("model_request") == 2
+        assert "adb_action" in [p["phase"] for p in tel["phases"]]
+        blob = repr(tel)
+        for secret in ("sk-SECRET", "pw@", "hunter2", "base64", "Wi-Fi"):
+            assert secret not in blob
+
+    def test_request_error_recorded_and_reraised(self, tmp_path):
+        agent = FakePhoneAgent(client=FakeModelClient([], raise_exc=ConnectionError("boom")))
+        r = make_runner(tmp_path, agent, agent_tap_guard=False, agent_early_stop=False)
+        run_step(r, TestStep(action="点击", screenshot_after=False))
+        reqs = r.telemetry.to_dict()["model_requests"]
+        assert reqs and reqs[0]["error_type"] == "ConnectionError"
+        assert r.telemetry.last_model_error() == "ConnectionError"
+
+    def test_telemetry_failure_never_breaks_execution(self, tmp_path):
+        class _Broken:
+            def begin_model_request(self, **kw):
+                raise RuntimeError("x")
+
+            def __getattr__(self, name):
+                def _f(*a, **k):
+                    raise RuntimeError("x")
+                return _f
+
+        agent = FakePhoneAgent([ON_ROW, finish()])
+        r = make_runner(tmp_path, agent, agent_tap_guard=False, agent_early_stop=False)
+        r.telemetry = _Broken()
+        res = run_step(r, TestStep(action="点击 Wi-Fi", screenshot_after=False))
+        assert res.status == StepStatus.PASSED
+        assert agent.action_handler.taps == [(540, 415)]

@@ -96,6 +96,50 @@ class AgentTelemetry:
             "start_ts": start_ts, "end_ts": end_ts, "duration": duration,
         })
 
+    def begin_model_request(
+        self, *, round_index: int | None, host: str | None = None, start_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """登记一次进行中的模型请求（``in_flight=True``），返回记录供 end_model_request 补全。
+
+        与 record_model_request 的区别：请求发出时就落一条，超时现场才能看出
+        "最后一次模型请求还在进行中"还是"已经返回、卡在别处"。
+        """
+        start = start_ts if start_ts is not None else time.time()
+        rec: dict[str, Any] = {
+            "attempt": len(self.model_requests) + 1, "retry_index": 0, "host": host,
+            "dns_result": None, "connection_result": None, "tls_result": None,
+            "http_status": None, "error_type": None, "ttfb": None,
+            "start_ts": start, "end_ts": None, "duration": None,
+            "round_index": round_index, "in_flight": True,
+        }
+        self.model_requests.append(rec)
+        self._last_phase = PHASE_MODEL_REQUEST
+        return rec
+
+    def end_model_request(
+        self, rec: dict[str, Any], *, end_ts: float | None = None,
+        error_type: str | None = None, ttfb: float | None = None,
+    ) -> None:
+        """补全 begin_model_request 登记的记录，并记一条 model_request 阶段耗时。"""
+        end = end_ts if end_ts is not None else time.time()
+        rec["end_ts"] = end
+        rec["duration"] = end - rec["start_ts"]
+        rec["error_type"] = error_type
+        rec["ttfb"] = ttfb
+        rec["in_flight"] = False
+        if error_type is not None:
+            self._last_model_error = error_type
+        self.record_phase(
+            phase=PHASE_MODEL_REQUEST, round_index=rec.get("round_index") or 0,
+            start_ts=rec["start_ts"], end_ts=end,
+        )
+
+    def last_model_request(self) -> dict[str, Any] | None:
+        """最后一次模型请求记录的浅拷贝（无记录返回 None）。"""
+        if not self.model_requests:
+            return None
+        return dict(self.model_requests[-1])
+
     def last_model_error(self) -> str | None:
         """返回最后一次模型请求异常类型（需求 18.9）。"""
         return self._last_model_error
@@ -147,7 +191,15 @@ class AgentTelemetry:
         thread_alive_at_timeout: bool, timeout_seconds: float,
     ) -> dict[str, Any]:
         """记录超时发生现场（需求 18.5）。返回该事件 dict 供后续补充清理结果。"""
+        last_req = self.model_requests[-1] if self.model_requests else None
         event: dict[str, Any] = {
+            # 最后一次模型请求是否仍在进行：True=卡在模型；False=模型已返回、慢在设备/动作
+            "model_request_in_flight": (
+                bool(last_req.get("in_flight")) if last_req is not None else None
+            ),
+            "last_model_request_duration": (
+                last_req.get("duration") if last_req is not None else None
+            ),
             "blocking_phase": blocking_phase, "round_index": round_index,
             "step_count": step_count, "thread_alive_at_timeout": thread_alive_at_timeout,
             "timeout_seconds": timeout_seconds,

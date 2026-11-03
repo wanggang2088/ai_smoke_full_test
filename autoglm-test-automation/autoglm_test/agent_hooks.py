@@ -1128,6 +1128,213 @@ class _NoteInjectingModelClient:
         return self._inner.request(messages)
 
 
+# ---------------------------------------------------------------------------
+# 停止标志 + 模型请求遥测（常驻底层代理，不受 Tap Guard / 早停开关影响）
+# ---------------------------------------------------------------------------
+#
+# 为什么要常驻在最底层：PhoneAgent 没有 cancel/stop，Python 线程也杀不掉。步骤超时后
+# 旧线程仍会在 `while _step_count < max_steps` 里继续截图、调模型、点手机；重试前的
+# agent.reset() 还会把 _step_count 清零，旧线程等于又拿到一整轮预算。
+#
+# 每轮必经 model_client.request 与 action_handler.execute，所以在这两处检查标志即可
+# 让旧线程在"当前这一轮"结束后退出。标志按**线程**绑定（threading.local）：runner 每次
+# 起线程都给一个新的 Event，新执行不会被旧标志误停。
+#
+# 叠放顺序：AgentHookHandle 安装时把"当前属性"记为 orig、卸载时换回 orig，因此只要
+# 先装本代理、再装 Tap Guard 代理，Tap Guard 卸载后属性落回本代理，旧线程依然经过检查。
+
+STOP_WAIT_DEFAULT = 15.0   # 置位后等待旧线程退出的秒数（受 grace_cap 约束）
+
+_stop_tls = threading.local()
+
+
+class AgentStopRequested(Exception):
+    """步骤已超时、runner 要求本线程的 Agent 循环停下（不再调模型、不再执行动作）。"""
+
+
+def bind_stop_event(event: threading.Event | None) -> None:
+    """在 Agent 工作线程内绑定本次执行的停止标志（None 解绑）。"""
+    _stop_tls.event = event
+
+
+def stop_requested() -> bool:
+    ev = getattr(_stop_tls, "event", None)
+    return ev is not None and ev.is_set()
+
+
+def _check_stop(where: str) -> None:
+    if stop_requested():
+        raise AgentStopRequested(f"步骤已超时，停止 Agent 循环（{where}）")
+
+
+def _safe_host(inner: Any) -> str | None:
+    """取模型服务 host（不含 userinfo/路径），取不到返回 None。"""
+    try:
+        from urllib.parse import urlsplit
+
+        base = getattr(getattr(inner, "config", None), "base_url", None)
+        if not isinstance(base, str) or not base:
+            return None
+        return urlsplit(base).hostname
+    except Exception:  # noqa: BLE001
+        return None
+
+
+class _StopGuardModelClient:
+    """model_client 底层代理：请求前后检查停止标志，并记录每次请求的耗时遥测。"""
+
+    def __init__(self, inner: Any, agent: Any, telemetry: Callable[[], Any]) -> None:
+        self._inner = inner
+        self._agent = agent
+        self._telemetry = telemetry
+
+    def __getattr__(self, name: str) -> Any:
+        inner = self.__dict__.get("_inner")
+        if inner is None:
+            raise AttributeError(name)
+        return getattr(inner, name)
+
+    def _begin(self) -> tuple[Any, Any]:
+        try:
+            tel = self._telemetry()
+            if tel is None:
+                return None, None
+            rnd = getattr(self._agent, "step_count", None)
+            rec = tel.begin_model_request(
+                round_index=rnd if isinstance(rnd, int) else None,
+                host=_safe_host(self._inner),
+            )
+            return tel, rec
+        except Exception as exc:  # noqa: BLE001 - 遥测失败绝不影响执行
+            logger.debug("模型请求遥测登记失败: %s", exc)
+            return None, None
+
+    @staticmethod
+    def _end(tel: Any, rec: Any, *, error_type: str | None, resp: Any = None) -> None:
+        if tel is None or rec is None:
+            return
+        try:
+            ttfb = getattr(resp, "time_to_first_token", None) if resp is not None else None
+            tel.end_model_request(
+                rec, error_type=error_type,
+                ttfb=ttfb if isinstance(ttfb, (int, float)) else None,
+            )
+            if error_type is None:
+                tel.enter_phase("response_parse")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("模型请求遥测补全失败: %s", exc)
+
+    def request(self, messages):
+        _check_stop("model_request")
+        tel, rec = self._begin()
+        try:
+            resp = self._inner.request(messages)
+        except BaseException as exc:
+            self._end(tel, rec, error_type=type(exc).__name__)
+            raise
+        self._end(tel, rec, error_type=None, resp=resp)
+        # 请求期间被置位：模型已返回也不再往下执行动作
+        _check_stop("model_response")
+        return resp
+
+
+class _StopGuardActionHandler:
+    """action_handler 底层代理：动作下发前检查停止标志，并记录动作阶段耗时。"""
+
+    def __init__(self, inner: Any, agent: Any, telemetry: Callable[[], Any]) -> None:
+        self._inner = inner
+        self._agent = agent
+        self._telemetry = telemetry
+
+    def __getattr__(self, name: str) -> Any:
+        inner = self.__dict__.get("_inner")
+        if inner is None:
+            raise AttributeError(name)
+        return getattr(inner, name)
+
+    def execute(self, action, screen_width, screen_height):
+        _check_stop("action")
+        tel = None
+        start = time.time()
+        try:
+            tel = self._telemetry()
+            if tel is not None:
+                tel.enter_phase("adb_action")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("动作阶段遥测登记失败: %s", exc)
+            tel = None
+        error_type: str | None = None
+        try:
+            return self._inner.execute(action, screen_width, screen_height)
+        except BaseException as exc:
+            error_type = type(exc).__name__
+            raise
+        finally:
+            if tel is not None:
+                try:
+                    rnd = getattr(self._agent, "step_count", None)
+                    rnd = rnd if isinstance(rnd, int) else 0
+                    tel.record_phase(
+                        phase="adb_action", round_index=rnd,
+                        start_ts=start, end_ts=time.time(),
+                    )
+                    kind = action.get("action") if isinstance(action, dict) else None
+                    if kind is None and isinstance(action, dict):
+                        kind = action.get("_metadata")
+                    tel.record_action_result(
+                        round_index=rnd,
+                        action_summary=str(kind)[:40] if kind is not None else None,
+                        error_type=error_type,
+                    )
+                    tel.enter_phase("screenshot")
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("动作阶段遥测补全失败: %s", exc)
+
+
+def uninstall_stop_guard(agent: Any) -> None:
+    """把本代理换回原对象（仅当属性仍是本代理时）；runner 在没有存活的旧线程时调用。"""
+    try:
+        attrs = vars(agent)
+    except TypeError:
+        return
+    for attr, cls in (
+        ("model_client", _StopGuardModelClient), ("action_handler", _StopGuardActionHandler),
+    ):
+        cur = attrs.get(attr)
+        if isinstance(cur, cls):
+            try:
+                setattr(agent, attr, cur.__dict__["_inner"])
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("卸载停止标志代理失败（%s）: %s", attr, exc)
+
+
+def install_stop_guard(agent: Any, telemetry: Callable[[], Any]) -> bool:
+    """给 agent 常驻安装停止标志 + 遥测代理（幂等）；不可挂接或已有其它代理时返回 False。
+
+    返回 True 表示当前 agent 的两处入口都经过本代理（含之前已装好的情况）。
+    """
+    try:
+        if not _agent_supports_hooks(agent):
+            return False
+        client = agent.model_client
+        handler = agent.action_handler
+        if isinstance(client, _StopGuardModelClient) and isinstance(
+            handler, _StopGuardActionHandler
+        ):
+            return True
+        # 已被其它代理包着（如 Tap Guard 代理未卸载）时不叠加，避免卸载顺序错乱
+        if isinstance(client, (_NoteInjectingModelClient, _StopGuardModelClient)) or isinstance(
+            handler, (_GuardedActionHandler, _StopGuardActionHandler)
+        ):
+            return False
+        agent.model_client = _StopGuardModelClient(client, agent, telemetry)
+        agent.action_handler = _StopGuardActionHandler(handler, agent, telemetry)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("安装停止标志代理失败: %s", exc)
+        return False
+
+
 
 # ---------------------------------------------------------------------------
 # 序列化（§3.5 键表唯一入口）、汇总日志、体积裁剪

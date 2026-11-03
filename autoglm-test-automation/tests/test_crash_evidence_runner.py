@@ -338,7 +338,8 @@ class TestR6R7:
         res = make_runner(tmp_path, crash_adb()).run_case(case([launch(), adb("boom_timeout")]))
         assert res.status == CaseStatus.FAILED
         assert res.step_results[1].executor == ce.SYNTHETIC_EXECUTOR
-        assert res.step_results[2].error_message == "步骤执行超时"
+        # @adb 超时保留原始报错（不再覆盖成通用的"步骤执行超时"）
+        assert res.step_results[2].error_message.startswith("@adb 指令执行超时")
 
     def test_r7_case_timeout_synthetic_appended(self, tmp_path):
         # launch 放 setup：setup 不受用例超时约束；用例超时预检在第 1 步前就命中 → 全部补 SKIPPED

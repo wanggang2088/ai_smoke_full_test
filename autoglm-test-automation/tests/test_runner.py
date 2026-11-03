@@ -4762,3 +4762,180 @@ def test_vision_fallback_uses_current_step_prompt(tmp_path, mode):
     assert len(prompts) == 1
     assert "允许 finish" in prompts[0]
     assert step.action == "点击目标"
+
+
+# ---------------------------------------------------------------------------
+# F1 有进展的超时：不做步骤级重试 + 用例级重试只放宽超时那一步 / F3 超时归因
+# ---------------------------------------------------------------------------
+
+def _timeout_exc(step_count, timeout=60):
+    exc = StepTimeoutError(f"步骤执行超时: 超过 {timeout} 秒")
+    exc.diagnostic = {"step_count": step_count, "timeout_seconds": timeout,
+                      "cancel_requested": True, "thread_alive_after_cleanup": False}
+    return exc
+
+
+class TestProgressedTimeout:
+    @staticmethod
+    def _runner(*, max_retries=1, scale=1.5, step_retries=1):
+        config = RunnerConfig(
+            output_dir="test_results", max_retries=max_retries,
+            step_timeout_retries=step_retries, step_retry_backoff=0.0,
+            step_retry_backoff_cap=0.0, progressed_timeout_retry_scale=scale,
+            crash_evidence=False,
+        )
+        return TestRunner(config=config, agent=_make_agent())
+
+    @staticmethod
+    def _script(runner, outcomes):
+        """按调用顺序返回/抛出 outcomes；记录每次调用拿到的步骤超时。"""
+        seen: list[int] = []
+        queue = list(outcomes)
+
+        def _fake(action, timeout):
+            seen.append(timeout)
+            item = queue.pop(0) if queue else AgentResult(steps=1)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        runner._run_agent_with_timeout = _fake
+        return seen
+
+    @staticmethod
+    def _case(n=3, step_timeout=60, case_timeout=300):
+        steps = [TestStep(action=f"步骤{i + 1}", timeout=step_timeout, screenshot_after=False)
+                 for i in range(n)]
+        case = _make_case(steps=steps)
+        case.timeout = case_timeout
+        return case
+
+    # ---- 步骤级 ----
+
+    def test_progressed_timeout_skips_step_retry_and_backfills_steps(self):
+        runner = self._runner()
+        seen = self._script(runner, [_timeout_exc(5), AgentResult(steps=1)])
+        res = runner._execute_step(TestStep(action="打开设置", timeout=60))
+        assert seen == [60]                       # 没有步骤级重试
+        assert res.status == StepStatus.ERROR
+        assert res.error_message == "步骤执行超时"
+        assert res.agent_steps == 5               # F3：回填 step_count，分类器判 step_timeout
+
+    @pytest.mark.parametrize("step_count", [1, 0, None])
+    def test_stalled_or_unknown_timeout_still_retries(self, step_count):
+        runner = self._runner()
+        seen = self._script(runner, [_timeout_exc(step_count), AgentResult(steps=2)])
+        res = runner._execute_step(TestStep(action="打开设置", timeout=60))
+        assert seen == [60, 60]                   # 保持现有步骤级重试
+        assert res.status == StepStatus.PASSED
+
+    def test_threshold_zero_disables_progress_check(self):
+        runner = self._runner()
+        runner.config.progressed_timeout_min_steps = 0
+        seen = self._script(runner, [_timeout_exc(9), AgentResult(steps=2)])
+        runner._execute_step(TestStep(action="打开设置", timeout=60))
+        assert seen == [60, 60]
+
+    # ---- 用例级 ----
+
+    def test_case_retry_relaxes_only_the_timed_out_step(self):
+        runner = self._runner()
+        seen = self._script(runner, [
+            AgentResult(steps=1), _timeout_exc(7),                      # 第 1 次：第 2 步有进展超时
+            AgentResult(steps=1), AgentResult(steps=3), AgentResult(steps=1),  # 重试全过
+        ])
+        case = self._case()
+        res = runner.run_case(case)
+        assert res.status == CaseStatus.PASSED
+        assert seen == [60, 60, 60, 90, 60]       # 只有第 2 步 ×1.5，且首次没有步骤级重试
+        rec = res.retry_records[0]
+        assert rec["retry_reason"] == "progressed_step_timeout"
+        assert rec["failed_step_index"] == 1 and rec["relaxed_step_index"] == 1
+        assert rec["original_timeout"] == 60 and rec["effective_timeout"] == 90
+        assert rec["capped_by_case_budget"] is False and rec["result"] == "passed"
+        # 报告口径：只留最后一次，步骤仍指向原始步骤
+        assert len(res.step_results) == 3
+        assert res.step_results[1].step is case.steps[1]
+        assert res.step_results[1].metadata["relaxed_timeout"]["effective_timeout"] == 90
+
+    def test_relaxed_timeout_capped_by_case_remaining_budget(self):
+        runner = self._runner()
+        seen = self._script(runner, [_timeout_exc(4), AgentResult(steps=1)])
+        res = runner.run_case(self._case(n=1, step_timeout=60, case_timeout=80))
+        rec = res.retry_records[0]
+        assert rec["scaled_timeout"] == 90
+        assert 60 <= rec["effective_timeout"] <= 80 and rec["effective_timeout"] == seen[1]
+        assert rec["capped_by_case_budget"] is True
+        assert rec["case_remaining"] is not None and rec["case_remaining"] <= 80
+
+    def test_relaxed_timeout_never_below_original(self):
+        runner = self._runner()
+        seen = self._script(runner, [_timeout_exc(4), AgentResult(steps=1)])
+        runner.run_case(self._case(n=1, step_timeout=60, case_timeout=30))
+        assert seen == [60, 60]
+
+    def test_scale_one_means_no_relaxation(self):
+        runner = self._runner(scale=1.0)
+        seen = self._script(runner, [_timeout_exc(4), AgentResult(steps=1)])
+        res = runner.run_case(self._case(n=1))
+        assert seen == [60, 60]
+        rec = res.retry_records[0]
+        assert rec["retry_reason"] == "progressed_step_timeout"
+        assert rec["relaxed_step_index"] is None and rec["effective_timeout"] is None
+
+    def test_stalled_timeout_case_retry_not_relaxed(self):
+        runner = self._runner()
+        seen = self._script(runner, [
+            _timeout_exc(1), _timeout_exc(1),     # 第 1 次：步骤级重试后仍卡住
+            AgentResult(steps=1),                 # 用例级重试通过
+        ])
+        res = runner.run_case(self._case(n=1))
+        assert seen == [60, 60, 60]
+        assert res.status == CaseStatus.PASSED
+        assert res.retry_records[0]["retry_reason"] == "stalled_step_timeout"
+        assert res.retry_records[0]["relaxed_step_index"] is None
+
+    def test_non_timeout_failure_reason_keeps_status_value(self):
+        runner = self._runner()
+        self._script(runner, [RuntimeError("boom"), AgentResult(steps=1)])
+        res = runner.run_case(self._case(n=1))
+        assert res.retry_records[0]["retry_reason"] == "error"
+
+    def test_retry_records_in_report_dict(self):
+        from autoglm_test.reporter import TestReporter
+        runner = self._runner()
+        self._script(runner, [_timeout_exc(4), AgentResult(steps=1)])
+        res = runner.run_case(self._case(n=1))
+        d = TestReporter._case_result_to_dict(res)
+        assert d["retry_records"][0]["retry_reason"] == "progressed_step_timeout"
+        no_retry = self._runner()
+        self._script(no_retry, [AgentResult(steps=1)])
+        assert TestReporter._case_result_to_dict(no_retry.run_case(self._case(n=1)))[
+            "retry_records"] == []
+
+
+class TestAdbTimeoutMessage:
+    def test_adb_run_timeout_message_keeps_command(self, monkeypatch):
+        import subprocess as sp
+        import autoglm_test.runner as runner_module
+
+        def _raise(*a, **k):
+            raise sp.TimeoutExpired(cmd="adb", timeout=5)
+
+        monkeypatch.setattr(runner_module.subprocess, "run", _raise)
+        runner = TestRunner(config=RunnerConfig(output_dir="test_results"), agent=_make_agent())
+        with pytest.raises(StepTimeoutError) as ei:
+            runner._adb_run(["shell", "input", "keyevent", "3"], 5, "@adb:home")
+        assert str(ei.value) == "@adb 指令执行超时: 超过 5 秒（@adb:home）"
+
+    def test_adb_step_timeout_keeps_original_error(self):
+        runner = TestRunner(config=RunnerConfig(output_dir="test_results"), agent=_make_agent())
+
+        def _boom(action, timeout):
+            raise StepTimeoutError(f"@adb 指令执行超时: 超过 {timeout} 秒（{action}）")
+
+        runner._run_adb_shortcut = _boom
+        res = runner._execute_step(TestStep(action="@adb:home", timeout=5, screenshot_after=False))
+        assert res.status == StepStatus.ERROR
+        assert res.error_message.startswith("@adb 指令执行超时: 超过 5 秒")
+        assert res.agent_steps == 0

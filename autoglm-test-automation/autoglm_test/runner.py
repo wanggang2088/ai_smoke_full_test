@@ -54,10 +54,12 @@ from autoglm_test.agent_telemetry import (
 from autoglm_test.api_probe import APIProbe
 from autoglm_test.device_readiness import (
     DEVICE_BLACK_SCREEN,
+    DEVICE_FROZEN,
     DEVICE_LOCKED,
     DEVICE_NOT_HOME,
     DEVICE_OOBE,
     DeviceReadinessChecker,
+    detect_frozen,
 )
 from autoglm_test.diagnostic_artifact import DiagnosticArtifact, write_artifact
 from autoglm_test.screenshot_diagnostics import ScreenshotDiagnostics
@@ -504,6 +506,81 @@ _SKIP_REASON_SUITE_PRECONDITION_PREFIX = "套件前置条件不满足"
 _SKIP_REASON_RUN_STOPPED = "执行被主动停止，剩余用例未执行"
 
 
+# ---------------------------------------------------------------------------
+# 设备卡死止损（freeze guard）
+#
+# 实测（TECNO LK7k 044，2026-10 电源套件 515470 → 515471）：用例停在锁屏，下一条归位的
+# WAKEUP + `wm dismiss-keyguard` 与锁屏 10s 超时灭屏撞在同一秒，SystemUI 留下
+# AodShowing=true、WM 一直持有 "keyguard" sleep token。之后画面是黑屏 + 状态栏，
+# `input keyevent 82` 卡到超时，只有重启能恢复；同套件后续 10 条全部失败（含 1 条误拦入库）。
+# 判定见 device_readiness.detect_frozen；每条用例归位后读一次 `dumpsys window displays`
+# （X6878 实测约 0.26s），只有焦点为空且 sleep token 非空时才再读 dumpsys power。
+# ---------------------------------------------------------------------------
+_FREEZE_GUARD_ENV = "AUTOGLM_FREEZE_GUARD"
+_FREEZE_GUARD_REBOOT_ENV = "AUTOGLM_FREEZE_GUARD_REBOOT"
+_FREEZE_PROBE_TIMEOUT_SEC = 8
+# 首次命中后隔多久复读确认：窗口切换瞬间焦点也会短暂为空，卡死是持续态。
+_FREEZE_CONFIRM_DELAY_SEC = 2.0
+# 现场采集：(文件名, adb 参数)。每条都单独限时、失败只记录不抛；
+# /data/anr 非 root 通常无权限，失败输出本身就是证据（说明拿不到 ANR trace）。
+_FREEZE_EVIDENCE_COMMANDS: tuple[tuple[str, list[str]], ...] = (
+    ("dumpsys_window.txt", ["shell", "dumpsys window; true"]),
+    ("dumpsys_activity_activities.txt", ["shell", "dumpsys activity activities; true"]),
+    ("dumpsys_power.txt", ["shell", "dumpsys power; true"]),
+    ("dumpsys_input.txt", ["shell", "dumpsys input; true"]),
+    ("logcat_events.txt", ["logcat", "-b", "events", "-d"]),
+    ("logcat_crash.txt", ["logcat", "-b", "crash", "-d"]),
+    ("ls_data_anr.txt", ["shell", "ls -l /data/anr 2>&1; true"]),
+)
+_FREEZE_EVIDENCE_CMD_TIMEOUT_SEC = 20
+_FREEZE_REBOOT_TIMEOUT_SEC = 180
+_SKIP_REASON_DEVICE_FROZEN = (
+    "DEVICE_NOT_READY: 设备卡死（keyguard sleep token 泄漏，无焦点窗口），"
+    "{detail}，本套件剩余用例未执行"
+)
+# 恢复动作之后探测「读不到」（adb 不可见 / dumpsys 无响应）不能再写成"仍卡死"：
+# X6766 实测 reboot 后手机约 50s 进桌面，但 USB 16 分钟未重新枚举，旧文案却写
+# "重启后未恢复"，让人以为是系统卡死、去查 ROM，实际要做的是拔插 USB。
+_SKIP_REASON_FREEZE_REBOOT_ADB_LOST = (
+    "DEVICE_NOT_READY: 卡死后整机重启，设备未重新连上 adb（USB 未回连），本套件剩余用例未执行"
+)
+_SKIP_REASON_FREEZE_UNRESPONSIVE = (
+    "DEVICE_NOT_READY: 设备卡死后做 sleep-wake，设备无响应（读不到窗口状态，可能掉线），"
+    "未启用重启，本套件剩余用例未执行"
+)
+# 事件 recovery_result 取值（写进 diagnostic_artifact extra.freeze_guard；字段名避开 token，会被脱敏）
+_FREEZE_RESULT_SLEEP_WAKE = "recovered_sleep_wake"
+_FREEZE_RESULT_REBOOT = "recovered_reboot"
+_FREEZE_RESULT_REBOOT_ADB_LOST = "reboot_adb_lost"
+_FREEZE_RESULT_STILL_FROZEN_AFTER_REBOOT = "still_frozen_after_reboot"
+_FREEZE_RESULT_STILL_FROZEN_NO_REBOOT = "still_frozen_no_reboot"
+_FREEZE_RESULT_UNRESPONSIVE_NO_REBOOT = "unresponsive_no_reboot"
+
+
+class DeviceFrozenError(Exception):
+    """归位后检测到设备卡死且恢复失败：当前用例与本套件剩余用例不再执行。
+
+    只在 runner 内部流转（run_case → run_suite），run_suite 把它转成带
+    `DEVICE_NOT_READY:` 前缀的 SKIPPED，插件按前缀归 platform_failure。
+    """
+
+    def __init__(self, skip_reason: str) -> None:
+        super().__init__(skip_reason)
+        self.skip_reason = skip_reason
+
+
+def _freeze_skip_reason(event: dict[str, Any]) -> str:
+    """按恢复结论（event["recovery_result"]）给出停跑文案，都带 DEVICE_NOT_READY: 前缀。"""
+    result = event.get("recovery_result")
+    if result == _FREEZE_RESULT_REBOOT_ADB_LOST:
+        return _SKIP_REASON_FREEZE_REBOOT_ADB_LOST
+    if result == _FREEZE_RESULT_UNRESPONSIVE_NO_REBOOT:
+        return _SKIP_REASON_FREEZE_UNRESPONSIVE
+    if result == _FREEZE_RESULT_STILL_FROZEN_AFTER_REBOOT:
+        return _SKIP_REASON_DEVICE_FROZEN.format(detail="sleep-wake + 重启后仍卡死")
+    return _SKIP_REASON_DEVICE_FROZEN.format(detail="sleep-wake 后未恢复（未启用重启）")
+
+
 # 本进程内**曾观察到已激活**（device_provisioned=1 且 user_setup_complete=1）的设备序列号。
 #
 # 这是区分"真·新机"与"被用例改坏"的**最可靠证据**：同一轮冒烟里先看到设备已激活、
@@ -673,6 +750,23 @@ def _env_int(name: str, default: int) -> int:
         logger.warning("环境变量 %s=%r 越界(应为正整数)，回退默认 %s", name, raw, default)
         return default
     return val
+
+
+def _timeout_step_count(exc: BaseException) -> int | None:
+    """取步骤超时异常诊断里的 Agent 已执行轮数；无诊断/非整数返回 None。"""
+    diag = getattr(exc, "diagnostic", None)
+    if not isinstance(diag, dict):
+        return None
+    sc = diag.get("step_count")
+    if isinstance(sc, bool) or not isinstance(sc, int):
+        return None
+    return sc
+
+
+# 用例级重试原因（写入 CaseResult.retry_records[].retry_reason）
+RETRY_REASON_PROGRESSED_TIMEOUT = "progressed_step_timeout"   # Agent 有进展但没收敛
+RETRY_REASON_STALLED_TIMEOUT = "stalled_step_timeout"         # 疑似卡在模型（step_count<=1/未知）
+RETRY_REASON_CASE_TIMEOUT = "case_timeout"                    # 用例总超时
 
 
 def _describe_black_screen_failure(diagnosis: dict[str, Any]) -> str:
@@ -879,6 +973,8 @@ class TestRunner:
         self._api_blocked = False
         # 设备就绪预检结果（供 artifact）
         self._device_readiness_result: Any | None = None
+        # 本套件内的设备卡死事件（供 artifact.extra["freeze_guard"]），run_suite 开头清空
+        self._freeze_guard_events: list[dict[str, Any]] = []
         # @case: 用例注册表 {case_id: TestCase}，由 run_suite 加载后填充
         self._case_registry: dict[str, TestCase] = {}
         self._case_registry_ambiguous: set[str] = set()
@@ -1436,11 +1532,22 @@ class TestRunner:
 
         except StepTimeoutError as exc:
             status = StepStatus.ERROR
-            error_message = "步骤执行超时"
+            # Agent 超时的通用文案保持"步骤执行超时"（归因口径不变）；@adb / 命令断言等
+            # 其它超时保留原始报错（含命令摘要），否则报告里看不出是哪条 adb 命令卡住。
+            raw_msg = str(exc).strip()
+            if raw_msg.startswith(("@adb", "命令断言")):
+                error_message = raw_msg
+            else:
+                error_message = "步骤执行超时"
             # 需求 18：附带超时诊断（阻塞阶段/清理结果/线程存活分类）供报告下钻。
             timeout_diag = getattr(exc, "diagnostic", None)
             if timeout_diag is not None:
                 step_diagnostic = timeout_diag
+                # 回填 Agent 已走轮数：插件分类器按 agent_steps<=0 判 model_timeout，
+                # 有进展的超时（step_count>0）才会归到 step_timeout。
+                sc = _timeout_step_count(exc)
+                if sc is not None and sc > 0:
+                    agent_steps = sc
         except DeviceConnectionError:
             # 需求 12.1: ADB 断连需要传播到上层处理
             raise
@@ -1486,6 +1593,7 @@ class TestRunner:
         retries = max(0, int(getattr(self.config, "step_timeout_retries", 0) or 0))
         backoff = float(getattr(self.config, "step_retry_backoff", 5.0) or 5.0)
         cap = float(getattr(self.config, "step_retry_backoff_cap", 30.0) or 30.0)
+        min_steps = int(getattr(self.config, "progressed_timeout_min_steps", 2) or 0)
 
         last_exc: StepTimeoutError | None = None
         for attempt in range(retries + 1):
@@ -1494,6 +1602,15 @@ class TestRunner:
             except StepTimeoutError as exc:
                 last_exc = exc
                 if attempt >= retries:
+                    raise
+                # Agent 已走过 >= min_steps 轮：模型在正常响应、只是没收敛，原地重跑同一步
+                # 只会再耗满一次预算。直接按超时失败，交给用例级重试（干净起点 + 放宽预算）。
+                step_count = _timeout_step_count(exc)
+                if min_steps > 0 and step_count is not None and step_count >= min_steps:
+                    logger.warning(
+                        "步骤超时但 Agent 已执行 %d 轮（>= %d，有进展未收敛），不做步骤级重试: %s",
+                        step_count, min_steps, action[:40],
+                    )
                     raise
                 # 探活：API 已挂就别再白等一个 timeout（快速失败优于硬等）
                 probe_error = self._probe_before_retry()
@@ -2244,11 +2361,7 @@ class TestRunner:
             reboot_timeout = max(180, timeout)
             # 重启清空内存里的 crash buffer（dropbox 落盘保留），证据里提示 logcat 覆盖不全
             self._note_evidence_flag("reboot_in_window")
-            self._adb_run(["reboot"], adb_timeout, action)
-            # 等设备重新上线,再等开机完成
-            self._adb_run(["wait-for-device"], reboot_timeout, action)
-            self._wait_boot_completed(reboot_timeout)
-            time.sleep(3)
+            self._reboot_and_wait(adb_timeout, reboot_timeout, action)
             return 0
 
         # 4) 桌面编辑模式类：@adb:edit_mode（长按桌面空白处进入编辑模式）
@@ -2901,6 +3014,9 @@ class TestRunner:
             SKIPPED，反而更难排查。
         """
         classification = getattr(result, "classification", "")
+        # 卡死设备走卡死恢复（sleep-wake → 重启），常规归位救不回来。
+        if classification == DEVICE_FROZEN:
+            return self._recover_frozen_readiness(result)
         # DEVICE_OOBE 只在"已激活设备被用例改坏 flag"时恢复（见 _is_stale_oobe_state）；
         # 真·未走完 OOBE 的新机仍照旧不碰。
         stale_oobe = _is_stale_oobe_state(result, self.config.device_id)
@@ -2968,6 +3084,41 @@ class TestRunner:
                 "设备恢复后仍未就绪（%s → %s）",
                 classification, getattr(recovered, "classification", "?"),
             )
+        return recovered
+
+    def _recover_frozen_readiness(self, result: Any) -> Any:
+        """就绪预检判 DEVICE_FROZEN：走卡死恢复后复检一次，返回最终结果。
+
+        LK7KDEVA17000029 实测：卡死设备原先被判 DEVICE_READY，连跑两轮白跑 34 条。
+        现在先判不健康，再给一次恢复机会；开关关闭或复检仍不就绪就照旧整套跳过。
+        """
+        if not self._freeze_guard_enabled():
+            logger.warning(
+                "设备就绪预检判定卡死（%s），%s=0，不做恢复", DEVICE_FROZEN, _FREEZE_GUARD_ENV
+            )
+            return result
+        raw = getattr(result, "raw", None) or {}
+        event = self._recover_frozen_device("suite_readiness", raw.get("frozen_signals"))
+        try:
+            recovered = self.device_readiness_checker.check()  # type: ignore[union-attr]
+        except Exception as exc:  # noqa: BLE001 - 复检异常时保留原结果，照旧拦截
+            logger.warning("设备就绪复检异常: %s: %s", type(exc).__name__, exc)
+            return result
+        _note_provisioned_state(self.config.device_id, recovered)
+        try:
+            recovered.raw["recovery"] = {
+                "attempted": True,
+                "classification_before": DEVICE_FROZEN,
+                "classification_after": getattr(recovered, "classification", "?"),
+                "recovered": bool(getattr(recovered, "ready", False)),
+                "action": "freeze_guard: " + " + ".join(
+                    a["method"] for a in event.get("attempts", [])
+                ),
+                "recovery_result": event.get("recovery_result"),
+                "evidence_dir": event.get("evidence_dir"),
+            }
+        except Exception:  # noqa: BLE001 - 留档失败不影响结论
+            pass
         return recovered
 
     def _describe_readiness_skip(self) -> str:
@@ -3255,6 +3406,225 @@ class TestRunner:
         )
         time.sleep(1.0)
 
+    # ------------------------------------------------------------------
+    # 设备卡死止损（见模块顶部 _FREEZE_GUARD_ENV 处背景）
+    # ------------------------------------------------------------------
+
+    def _freeze_guard_enabled(self) -> bool:
+        return _env_bool(_FREEZE_GUARD_ENV, bool(getattr(self.config, "freeze_guard", True)))
+
+    def _freeze_guard_reboot_enabled(self) -> bool:
+        # 默认不重启（见 RunnerConfig.freeze_guard_reboot）：只有显式 =1 / 配置 True 才重启
+        return _env_bool(
+            _FREEZE_GUARD_REBOOT_ENV,
+            bool(getattr(self.config, "freeze_guard_reboot", False)),
+        )
+
+    def _probe_frozen(self) -> dict[str, Any] | None:
+        """读一次卡死信号，返回 detect_frozen 的结果；读不到返回 None（不下结论）。
+
+        健康设备只发一条 `dumpsys window displays`（焦点 + sleep token 都在这一段）；
+        只有焦点为空且 token 非空时才补读 `dumpsys power` 看 wakefulness。
+        取全量输出在 Python 里解析，不用 `grep -m 1`（会让 dumpsys 收到 Broken pipe）。
+        """
+        try:
+            window = self._adb_run(
+                ["shell", "dumpsys window displays; true"],
+                _FREEZE_PROBE_TIMEOUT_SEC, "@adb:freeze_probe(window)",
+            )
+        except Exception as exc:  # noqa: BLE001 - 探测失败不下卡死结论
+            logger.debug("卡死探测读取 dumpsys window 失败: %s", exc)
+            return None
+        signals = detect_frozen(window, "")
+        focus_null = (signals.get("current_focus") or "").lower() == "null"
+        if not (focus_null and signals.get("sleep_entries")):
+            return signals
+        try:
+            power = self._adb_run(
+                ["shell", "dumpsys power; true"],
+                _FREEZE_PROBE_TIMEOUT_SEC, "@adb:freeze_probe(power)",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("卡死探测读取 dumpsys power 失败: %s", exc)
+            return None
+        return detect_frozen(window, power)
+
+    def _check_device_frozen(self) -> tuple[bool | None, dict[str, Any] | None]:
+        """判定设备是否卡死：命中后隔 _FREEZE_CONFIRM_DELAY_SEC 复读，两次都成立才算。
+
+        返回 (frozen, signals)；frozen=None 表示读不到（调用方按"不确定"处理）。
+        """
+        signals = self._probe_frozen()
+        if signals is None:
+            return None, None
+        if not signals.get("frozen"):
+            return False, signals
+        time.sleep(_FREEZE_CONFIRM_DELAY_SEC)
+        again = self._probe_frozen()
+        if again is None:
+            return None, signals
+        return bool(again.get("frozen")), again
+
+    def _capture_freeze_evidence(self, label: str) -> tuple[str, dict[str, str]]:
+        """把卡死现场抓到 {output_dir}/freeze_guard/<label>_<时间>/，返回 (相对目录, 各文件状态)。
+
+        每条命令单独限时、失败只记录不抛 —— 抓不到现场也不能耽误后面的恢复。
+        """
+        from autoglm_test.screenshot import _sanitize_label
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_dir = os.path.join(
+            self.config.output_dir, "freeze_guard",
+            f"{_sanitize_label(label or 'suite')}_{stamp}",
+        )
+        status: dict[str, str] = {}
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as exc:
+            logger.warning("卡死现场目录创建失败: %s", exc)
+            return "", {"_dir": f"error: {type(exc).__name__}"}
+        for filename, args in _FREEZE_EVIDENCE_COMMANDS:
+            header = f"# adb {' '.join(args)}\n"
+            try:
+                out = self._adb_capture(
+                    list(args), _FREEZE_EVIDENCE_CMD_TIMEOUT_SEC, f"@adb:freeze_evidence({filename})"
+                )
+                body = (
+                    f"{header}# exit={out.exit_code}\n{out.stdout}"
+                    + (f"\n--- stderr ---\n{out.stderr}" if out.stderr else "")
+                )
+                status[filename] = "ok" if out.exit_code == 0 else f"exit={out.exit_code}"
+            except Exception as exc:  # noqa: BLE001 - 单条失败不影响其余采集
+                body = f"{header}# 采集失败: {type(exc).__name__}: {exc}\n"
+                status[filename] = f"error: {type(exc).__name__}"
+            try:
+                with open(os.path.join(out_dir, filename), "w", encoding="utf-8") as fh:
+                    fh.write(body)
+            except OSError as exc:
+                status[filename] = f"write_error: {type(exc).__name__}"
+        try:
+            rel = os.path.relpath(out_dir, self.config.output_dir).replace("\\", "/")
+        except ValueError:
+            rel = out_dir.replace("\\", "/")
+        return rel, status
+
+    def _recover_frozen_device(
+        self, label: str, signals: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """卡死已确认：抓现场 → sleep-wake → （允许时）重启，返回事件记录（含 recovered/method）。
+
+        事件同时追加到 self._freeze_guard_events，落进诊断产物 extra["freeze_guard"]。
+        所有动作异常都吞掉，由每步之后的复检说话。
+        """
+        logger.error(
+            "检测到设备卡死（%s）：mCurrentFocus=%s sleep=%s wakefulness=%s，抓现场并尝试恢复",
+            label,
+            (signals or {}).get("current_focus"),
+            (signals or {}).get("sleep_entries"),
+            (signals or {}).get("wakefulness"),
+        )
+        event: dict[str, Any] = {
+            "case": label,
+            "detected_at": datetime.now().isoformat(timespec="seconds"),
+            "signals": signals,
+            "attempts": [],
+            "recovered": False,
+            "method": None,
+            # 恢复结论（_FREEZE_RESULT_*），停跑文案按它区分
+            "recovery_result": None,
+        }
+        events = getattr(self, "_freeze_guard_events", None)
+        if events is None:
+            events = self._freeze_guard_events = []
+        events.append(event)
+        event["evidence_dir"], event["evidence_files"] = self._capture_freeze_evidence(label)
+
+        # 1) sleep-wake：先让 WM 真正走一遍睡眠再唤醒，有机会释放泄漏的 sleep token
+        try:
+            self._adb_run(
+                ["shell", "input", "keyevent", "KEYCODE_SLEEP"],
+                _FREEZE_PROBE_TIMEOUT_SEC, "@adb:sleep(卡死恢复)",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("卡死恢复（SLEEP）失败: %s", exc)
+        time.sleep(2.0)
+        try:
+            self._wake_and_unlock()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("卡死恢复（唤醒解锁）失败: %s", exc)
+        time.sleep(1.0)
+        frozen, after = self._check_device_frozen()
+        event["attempts"].append({"method": "sleep_wake", "frozen": frozen, "signals": after})
+        # frozen: False=已恢复 / True=仍卡死 / None=读不到（adb 不可见或 dumpsys 无响应）
+        if frozen is False:
+            event["recovered"], event["method"] = True, "sleep_wake"
+            event["recovery_result"] = _FREEZE_RESULT_SLEEP_WAKE
+        elif self._freeze_guard_reboot_enabled():
+            # 2) 整机重启（复用 @adb:reboot 的实现与超时），开机后常规归位再复检
+            self._note_evidence_flag("reboot_in_window")
+            reboot_error = None
+            try:
+                self._reboot_and_wait(30, _FREEZE_REBOOT_TIMEOUT_SEC, "@adb:reboot(卡死恢复)")
+            except Exception as exc:  # noqa: BLE001
+                reboot_error = f"{type(exc).__name__}: {exc}"[:200]
+                logger.warning("卡死恢复（重启）失败: %s", exc)
+            try:
+                self._reset_to_home()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("卡死恢复（重启后归位）失败: %s", exc)
+            frozen, after = self._check_device_frozen()
+            attempt: dict[str, Any] = {"method": "reboot", "frozen": frozen, "signals": after}
+            if reboot_error:
+                attempt["error"] = reboot_error
+            event["attempts"].append(attempt)
+            if frozen is False:
+                event["recovered"], event["method"] = True, "reboot"
+                event["recovery_result"] = _FREEZE_RESULT_REBOOT
+            elif frozen is None:
+                # 重启后探测读不到：设备没重新出现在 adb 上，不是"仍卡死"
+                event["recovery_result"] = _FREEZE_RESULT_REBOOT_ADB_LOST
+            else:
+                event["recovery_result"] = _FREEZE_RESULT_STILL_FROZEN_AFTER_REBOOT
+        else:
+            logger.warning(
+                "卡死恢复：未启用整机重启（%s 未设为 1），不做重启", _FREEZE_GUARD_REBOOT_ENV
+            )
+            event["recovery_result"] = (
+                _FREEZE_RESULT_UNRESPONSIVE_NO_REBOOT if frozen is None
+                else _FREEZE_RESULT_STILL_FROZEN_NO_REBOOT
+            )
+
+        if event["recovered"]:
+            if event["method"] == "sleep_wake":
+                # sleep-wake 后设备停在锁屏刚解开的状态，补一次常规归位
+                try:
+                    self._reset_to_home()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("卡死恢复后归位失败: %s", exc)
+            logger.warning(
+                "设备卡死已自愈（方式：%s），现场: %s",
+                "sleep-wake" if event["method"] == "sleep_wake" else "reboot",
+                event["evidence_dir"],
+            )
+        else:
+            logger.error(
+                "设备卡死恢复失败（已尝试: %s），现场: %s",
+                ", ".join(a["method"] for a in event["attempts"]), event["evidence_dir"],
+            )
+        return event
+
+    def _freeze_guard_after_reset(self, label: str) -> None:
+        """用例归位后检测卡死；恢复失败抛 DeviceFrozenError（本套件剩余用例停跑）。"""
+        if not self._freeze_guard_enabled():
+            return
+        frozen, signals = self._check_device_frozen()
+        if not frozen:
+            return
+        event = self._recover_frozen_device(label, signals)
+        if event["recovered"]:
+            return
+        raise DeviceFrozenError(_freeze_skip_reason(event))
+
     def _get_screen_size(self, timeout: int, action: str) -> tuple[int, int]:
         """读取设备分辨率，返回 (width, height)。解析失败回退 1080x2400。"""
         try:
@@ -3401,7 +3771,9 @@ class TestRunner:
             )
             return (proc.stdout or "").strip()
         except subprocess.TimeoutExpired as exc:
-            raise StepTimeoutError(f"@adb 指令执行超时: 超过 {timeout} 秒") from exc
+            raise StepTimeoutError(
+                f"@adb 指令执行超时: 超过 {timeout} 秒（{str(action)[:80]}）"
+            ) from exc
         except subprocess.CalledProcessError as exc:
             # returncode 与 stdout 一并带上：adb 有一类失败**只写 stdout 不写 stderr**
             # （典型如 `adb push` 的 "no devices/emulators found"、pm 命令的 Failure），
@@ -3414,6 +3786,14 @@ class TestRunner:
             ) from exc
         except FileNotFoundError as exc:
             raise RuntimeError("adb 未安装或不在 PATH 中") from exc
+
+    def _reboot_and_wait(self, adb_timeout: int, reboot_timeout: int, action: str) -> None:
+        """整机重启并等开机完成（`@adb:reboot` 与卡死恢复共用）。"""
+        self._adb_run(["reboot"], adb_timeout, action)
+        # 等设备重新上线,再等开机完成
+        self._adb_run(["wait-for-device"], reboot_timeout, action)
+        self._wait_boot_completed(reboot_timeout)
+        time.sleep(3)
 
     def _wait_boot_completed(self, timeout: int) -> None:
         """轮询 sys.boot_completed=1,最长 timeout 秒。"""
@@ -3452,12 +3832,39 @@ class TestRunner:
                 "未安装时仅 @adb: 直通步骤与 @adb: 命令断言可执行。"
             )
 
+        # 停止标志 + 模型请求遥测代理必须先于 Tap Guard 代理安装（见 agent_hooks 说明）
+        stop_guard = self._ensure_stop_guard()
         handle = self._install_agent_hooks(timeout)
         try:
-            return self._run_agent_thread(action, timeout, handle)
+            return self._run_agent_thread(action, timeout, handle, stop_guard=stop_guard)
         finally:
             if handle is not None:
                 handle.close()
+            self._release_stop_guard()
+
+    def _ensure_stop_guard(self) -> bool:
+        """给 agent 装停止标志 + 遥测代理（幂等）；不可挂接时返回 False，不影响执行。"""
+        if self.agent is None:
+            return False
+        try:
+            return agent_hooks.install_stop_guard(self.agent, lambda: self.telemetry)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("停止标志代理安装失败: %s", exc)
+            return False
+
+    def _release_stop_guard(self) -> None:
+        """没有存活的超时旧线程时卸载停止标志代理（保持"run 结束换回原对象"的约定）。
+
+        还有旧线程活着就保留：它下一轮仍要经过代理检查标志才会停下。
+        """
+        zombies = [t for t in getattr(self, "_agent_zombies", []) if t.is_alive()]
+        self._agent_zombies = zombies
+        if zombies or self.agent is None:
+            return
+        try:
+            agent_hooks.uninstall_stop_guard(self.agent)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("停止标志代理卸载失败: %s", exc)
 
     def _install_agent_hooks(self, timeout: int) -> agent_hooks.AgentHookHandle | None:
         """按当前步骤会话给 agent 装 Tap Guard / 早停代理；不可挂接或失败返回 None。"""
@@ -3480,12 +3887,16 @@ class TestRunner:
             return None
 
     def _run_agent_thread(
-        self, action: str, timeout: int, handle: agent_hooks.AgentHookHandle | None
+        self, action: str, timeout: int, handle: agent_hooks.AgentHookHandle | None,
+        *, stop_guard: bool = False,
     ) -> AgentResult:
         result_holder: list = []
         exception_holder: list[Exception] = []
+        # 每次起线程都用新的停止标志：重试 / 下一步 / 下一条用例不会被上一次的置位误停
+        stop_event = threading.Event()
 
         def _target() -> None:
+            agent_hooks.bind_stop_event(stop_event)
             if handle is not None:
                 handle.bind_current_thread()
             try:
@@ -3493,6 +3904,8 @@ class TestRunner:
                 result_holder.append(res)
             except Exception as exc:
                 exception_holder.append(exc)
+            finally:
+                agent_hooks.bind_stop_event(None)
 
         thread = threading.Thread(target=_target, daemon=True)
         thread.start()
@@ -3512,7 +3925,9 @@ class TestRunner:
 
         if thread.is_alive():
             # 需求 18.5-18.8：记录超时现场 + 清理尝试 + 分类（线程仍活/已停）。
-            diag = self._record_timeout_diagnostics(thread, timeout)
+            diag = self._record_timeout_diagnostics(
+                thread, timeout, stop_event=stop_event, stop_guard=stop_guard
+            )
             err = StepTimeoutError(f"步骤执行超时: 超过 {timeout} 秒")
             # 把超时诊断挂到异常上，供 _execute_step 写入 StepResult.diagnostic。
             err.diagnostic = diag  # type: ignore[attr-defined]
@@ -3539,17 +3954,23 @@ class TestRunner:
         return AgentResult(steps=0)
 
     def _record_timeout_diagnostics(
-        self, thread: threading.Thread, timeout: float
+        self, thread: threading.Thread, timeout: float, *,
+        stop_event: threading.Event | None = None, stop_guard: bool = False,
     ) -> dict[str, Any] | None:
         """记录步骤超时现场与清理结果，返回可挂到异常/StepResult 的诊断 dict（需求 18.5-18.8）。
 
-        Python 线程无法强制杀死：若 agent 暴露 cancel/stop 方法则尽力调用，否则仅记录
-        "已请求取消 + 线程仍存活"。清理后线程仍存活 → STEP_TIMEOUT_THREAD_ALIVE；
-        已停 → STEP_TIMEOUT_THREAD_STOPPED。遥测未启用时仍返回轻量诊断 dict。
+        Python 线程无法强制杀死。装了停止标志代理（stop_guard）时置位 stop_event，旧线程在
+        下一次模型请求/动作下发前抛 AgentStopRequested 退出；这里最多等
+        min(AUTOGLM_AGENT_STOP_WAIT, grace_cap) 秒看它是否退出（退出即返回，不白等）。
+        未装代理时（mock agent 等）退回旧逻辑：尝试 agent.cancel/stop/abort，只等 1 秒。
+        清理后线程仍存活 → STEP_TIMEOUT_THREAD_ALIVE；已停 → STEP_TIMEOUT_THREAD_STOPPED。
         """
         blocking_phase = self.telemetry.last_phase() if self.telemetry else None
         last_model_error = self.telemetry.last_model_error() if self.telemetry else None
+        last_req = self.telemetry.last_model_request() if self.telemetry else None
         step_count = getattr(self.agent, "step_count", None)
+        if not isinstance(step_count, int):
+            step_count = None
         event = None
         if self.telemetry is not None:
             event = self.telemetry.record_timeout(
@@ -3562,6 +3983,9 @@ class TestRunner:
         # 尽力请求取消（agent 若支持）
         cleanup_start = time.time()
         cancel_requested = False
+        if stop_event is not None:
+            stop_event.set()
+            cancel_requested = bool(stop_guard)
         for cancel_attr in ("cancel", "stop", "abort"):
             fn = getattr(self.agent, cancel_attr, None)
             if callable(fn):
@@ -3571,9 +3995,18 @@ class TestRunner:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("请求 agent.%s() 取消失败: %s", cancel_attr, exc)
                 break
-        # 给一个短暂的收尾窗口再复查线程状态
-        thread.join(timeout=1.0)
+        # 收尾窗口：停止标志生效需等当前这一轮（在途模型请求/动作）结束，给够时间但不超宽限上限
+        if stop_guard and stop_event is not None:
+            stop_wait = max(1.0, min(
+                float(_env_int("AUTOGLM_AGENT_STOP_WAIT", int(agent_hooks.STOP_WAIT_DEFAULT))),
+                float(_env_int("AUTOGLM_AGENT_HOOK_GRACE_CAP", 30)),
+            ))
+        else:
+            stop_wait = 1.0
+        thread.join(timeout=stop_wait)
         thread_alive_after = thread.is_alive()
+        if thread_alive_after:
+            self._agent_zombies = [*getattr(self, "_agent_zombies", []), thread]
         cleanup_duration = time.time() - cleanup_start
         classification = (
             STEP_TIMEOUT_THREAD_ALIVE if thread_alive_after else STEP_TIMEOUT_THREAD_STOPPED
@@ -3597,9 +4030,15 @@ class TestRunner:
             "last_model_error": last_model_error,
             "step_count": step_count,
             "cancel_requested": cancel_requested,
+            "stop_wait_seconds": stop_wait,
             "thread_alive_after_cleanup": thread_alive_after,
             "cleanup_duration": cleanup_duration,
             "timeout_seconds": timeout,
+            # 超时那一刻最后一次模型请求是否仍在进行：True=卡在模型；False=已返回、慢在别处；
+            # None=本进程还没有模型请求记录（未装遥测代理的 agent）
+            "model_request_in_flight": (
+                bool(last_req.get("in_flight")) if last_req is not None else None
+            ),
         }
 
     # ---------------------------------------------------------------------------
@@ -4120,8 +4559,11 @@ class TestRunner:
 
         result_holder: list = []
         exception_holder: list[Exception] = []
+        self._ensure_stop_guard()
+        stop_event = threading.Event()
 
         def _target() -> None:
+            agent_hooks.bind_stop_event(stop_event)
             try:
                 # 每步重置：让 step() 以 is_first 路径把「这一条指令 + 当前屏」喂给模型，
                 # 避免历史对话误导（录制步骤为独立原子操作，不依赖对话历史）。
@@ -4133,13 +4575,19 @@ class TestRunner:
                 result_holder.append(res)
             except Exception as exc:  # noqa: BLE001
                 exception_holder.append(exc)
+            finally:
+                agent_hooks.bind_stop_event(None)
 
         thread = threading.Thread(target=_target, daemon=True)
         thread.start()
         thread.join(timeout=timeout)
 
         if thread.is_alive():
+            # 单步模式只有一轮：置位后它不会再下发这一步的动作
+            stop_event.set()
+            self._agent_zombies = [*getattr(self, "_agent_zombies", []), thread]
             raise StepTimeoutError(f"步骤执行超时: 超过 {timeout} 秒")
+        self._release_stop_guard()
 
         if exception_holder:
             raise exception_holder[0]
@@ -4430,8 +4878,10 @@ class TestRunner:
 
         started_at = datetime.now()
         step_results: list[StepResult] = []
+        retry_records: list[dict[str, Any]] = []
         case_status = CaseStatus.PASSED
         device_lost = False
+        device_frozen = False
 
         # 开始录屏（每个用例一段录屏）
         if self.screen_record_manager:
@@ -4444,6 +4894,8 @@ class TestRunner:
             #    —— home 本身并不会关掉盖在桌面上的引导弹窗。
             if getattr(self.config, "case_home_reset", True):
                 self._reset_to_home(skip_home=self._setup_starts_with_home(case))
+                # 归位后检测卡死：命中 → 抓现场 + 恢复；恢复不了抛 DeviceFrozenError 停跑本套件
+                self._freeze_guard_after_reset(output_case_id)
 
             # 0.5 前置门：判"这条用例在当前设备上该不该跑"，不成立 → SKIPPED。
             #     放在 setup 之前 —— 条件都不成立，归位/授权这些准备动作没必要做。
@@ -4552,7 +5004,18 @@ class TestRunner:
                 # 保留首次尝试的 step_results，由 run_case 包装层改判。
                 pass
             elif case_status != CaseStatus.PASSED and self.config.max_retries > 0:
+                prev_reason, prev_idx = self._classify_attempt_failure(
+                    step_results, case_status, case_timeout_hit
+                )
                 for _retry in range(self.config.max_retries):
+                    retry_record: dict[str, Any] = {
+                        "attempt": _retry + 2,          # 首次执行记 1，第一次重试记 2
+                        "retry_reason": prev_reason,
+                        "failed_step_index": prev_idx,
+                        "relaxed_step_index": None,
+                        "effective_timeout": None,
+                    }
+                    retry_records.append(retry_record)
                     # reset 失败不应掩盖原始失败原因（与本文件其余两处 reset 保持一致）
                     try:
                         self.agent.reset()
@@ -4567,10 +5030,13 @@ class TestRunner:
                     # 尤其依赖这一步 —— 项目约定归位是执行器职责、不写进 case 级 setup。
                     if getattr(self.config, "case_home_reset", True):
                         self._reset_to_home(skip_home=self._setup_starts_with_home(case))
+                        self._freeze_guard_after_reset(output_case_id)
 
                     # 重新执行 setup (需求 8.4)
                     setup_passed, _ = self._run_setup(case)
                     if not setup_passed:
+                        retry_record["result"] = "setup_failed"
+                        prev_reason, prev_idx = "setup_failed", None
                         continue
 
                     step_results = []
@@ -4578,17 +5044,48 @@ class TestRunner:
                     case_start_time = time.time()
                     case_timeout_hit = False
 
-                    for step in case.steps:
+                    for step_idx, step in enumerate(case.steps):
                         elapsed = time.time() - case_start_time
                         if case.timeout and elapsed >= case.timeout:
                             case_timeout_hit = True
                             break
 
+                        # 上一次是"有进展的步骤超时"：只给超时的那一步放宽预算
+                        run_step = step
+                        relax_info: dict[str, Any] | None = None
+                        if (
+                            prev_reason == RETRY_REASON_PROGRESSED_TIMEOUT
+                            and step_idx == prev_idx
+                        ):
+                            relax_info = self._relaxed_step_timeout(
+                                step, case, case_start_time
+                            )
+                            if relax_info is not None:
+                                relax_info["relaxed_step_index"] = step_idx
+                                run_step = replace(
+                                    step, timeout=relax_info["effective_timeout"]
+                                )
+                                retry_record.update(relax_info)
+                                logger.warning(
+                                    "用例 %s 重试：第 %d 步上次有进展超时，步骤超时 %ss → %ss"
+                                    "（倍数 %.2f，用例剩余 %s）",
+                                    case.id, step_idx + 1, relax_info["original_timeout"],
+                                    relax_info["effective_timeout"], relax_info["scale"],
+                                    relax_info["case_remaining"],
+                                )
+
                         step_result = self._execute_step(
-                            step,
+                            run_step,
                             exec_mode=case.exec_mode,
                             idempotent=case.idempotent_replay,
                         )
+                        if run_step is not step:
+                            # 报告里仍指向用例原始步骤；放宽信息写进 metadata 便于核对
+                            step_result.step = step
+                            step_result.metadata = {
+                                **(step_result.metadata or {}),
+                                "relaxed_timeout": relax_info,
+                            }
                         step_results.append(step_result)
                         # SKIPPED（幂等前置命中）视为通过继续；仅 FAILED / ERROR 终止。
                         if step_result.status in (StepStatus.FAILED, StepStatus.ERROR):
@@ -4619,12 +5116,22 @@ class TestRunner:
                                 )
                             )
 
+                    retry_record["result"] = case_status.value
                     if case_status == CaseStatus.PASSED:
                         break
+                    prev_reason, prev_idx = self._classify_attempt_failure(
+                        step_results, case_status, case_timeout_hit
+                    )
 
         except DeviceConnectionError:
             # 需求 12.1: ADB 断连需要传播到 run_suite 处理（设备已掉线，不再采集证据）
             device_lost = True
+            raise
+
+        except DeviceFrozenError:
+            # 卡死且恢复失败：传播到 run_suite 停跑本套件。teardown 不做 ——
+            # 卡死设备上 input 类命令会卡到超时，跑了也只是白等。
+            device_frozen = True
             raise
 
         except Exception as exc:
@@ -4632,11 +5139,12 @@ class TestRunner:
             case_status = CaseStatus.ERROR
 
         finally:
-            # 4. 始终执行 teardown (需求 5.3)
-            self._run_teardown(case)
+            # 4. 始终执行 teardown (需求 5.3)；设备卡死时跳过（见上）
+            if not device_frozen:
+                self._run_teardown(case)
 
             # 4.5 Crash/ANR 证据最终采集：teardown 之后、录屏 stop 之前（覆盖所有退出路径）
-            if not device_lost:
+            if not device_lost and not device_frozen:
                 self._crash_evidence = self._finish_crash_evidence()
             crash_decisive = bool(self._crash_evidence and self._crash_evidence.get("decisive"))
 
@@ -4661,7 +5169,70 @@ class TestRunner:
             finished_at=finished_at,
             duplicate_case_id=occurrence is not None,
             duplicate_occurrence=occurrence,
+            retry_records=retry_records,
         )
+
+    def _classify_attempt_failure(
+        self, step_results: list[StepResult], case_status: CaseStatus, case_timeout_hit: bool,
+    ) -> tuple[str, int | None]:
+        """归纳一次尝试的失败原因，返回 (retry_reason, 失败步骤在 case.steps 中的索引)。
+
+        步骤超时按超时诊断的 step_count 区分：>= progressed_timeout_min_steps 记
+        progressed_step_timeout（Agent 有进展、没收敛），否则 stalled_step_timeout。
+        其它失败沿用用例状态原值（failed / error），用例总超时记 case_timeout。
+        """
+        if case_timeout_hit:
+            return RETRY_REASON_CASE_TIMEOUT, None
+        failed_idx = None
+        for i, sr in enumerate(step_results):
+            if sr.status in (StepStatus.FAILED, StepStatus.ERROR):
+                failed_idx = i
+        if failed_idx is None:
+            return case_status.value, None
+        sr = step_results[failed_idx]
+        diag = sr.diagnostic if isinstance(sr.diagnostic, dict) else None
+        is_agent_timeout = sr.status == StepStatus.ERROR and (
+            (diag is not None and "timeout_seconds" in diag)
+            or (sr.error_message or "").startswith("步骤执行超时")
+        )
+        if not is_agent_timeout:
+            return case_status.value, failed_idx
+        min_steps = int(getattr(self.config, "progressed_timeout_min_steps", 2) or 0)
+        sc = diag.get("step_count") if diag is not None else None
+        if (
+            min_steps > 0 and isinstance(sc, int) and not isinstance(sc, bool)
+            and sc >= min_steps
+        ):
+            return RETRY_REASON_PROGRESSED_TIMEOUT, failed_idx
+        return RETRY_REASON_STALLED_TIMEOUT, failed_idx
+
+    def _relaxed_step_timeout(
+        self, step: TestStep, case: TestCase, case_start_time: float,
+    ) -> dict[str, Any] | None:
+        """计算重试时"有进展超时"那一步的放宽预算；倍数 <= 1.0 返回 None（不放宽）。
+
+        生效值 = min(原值 × 倍数, 用例剩余预算)，且不低于原值 —— 用例剩余预算不足时
+        不把这一步压到比首次还短（与现行"步骤预算不受用例剩余预算截断"一致）。
+        """
+        scale = float(getattr(self.config, "progressed_timeout_retry_scale", 1.0) or 1.0)
+        if scale <= 1.0:
+            return None
+        original = int(step.timeout)
+        scaled = int(math.ceil(original * scale))
+        remaining: float | None = None
+        effective = scaled
+        if case.timeout:
+            remaining = case.timeout - (time.time() - case_start_time)
+            if effective > remaining:
+                effective = max(original, int(remaining))
+        return {
+            "original_timeout": original,
+            "scaled_timeout": scaled,
+            "effective_timeout": effective,
+            "scale": scale,
+            "case_remaining": round(remaining, 1) if remaining is not None else None,
+            "capped_by_case_budget": effective < scaled,
+        }
 
     def run_suite(self, suite_path: str) -> SuiteResult:
         """执行整个测试套件。
@@ -4681,6 +5252,7 @@ class TestRunner:
             SuiteResult 包含所有用例结果和统计汇总。
         """
         started_at = datetime.now()
+        self._freeze_guard_events = []
 
         # 1. 加载套件
         loader = TestCaseLoader()
@@ -4859,18 +5431,21 @@ class TestRunner:
             else:
                 stopped = False
                 device_lost = False
+                # 设备卡死且恢复失败时的 skip_reason（带 DEVICE_NOT_READY 前缀）；None=未卡死
+                device_frozen_reason: str | None = None
                 for i, case in enumerate(cases):
-                    if stopped or device_lost:
+                    if stopped or device_lost or device_frozen_reason:
                         # 剩余用例标记为 SKIPPED (需求 4.4 / 12.2)
-                        # 两种原因要分开写：device_lost 是环境问题（设备掉线、需要人
-                        # 看设备），stopped 是主动停止（正常控制流），归因责任方不同。
+                        # 原因要分开写：device_lost / 卡死是环境问题（需要人看设备），
+                        # stopped 是主动停止（正常控制流），归因责任方不同。
                         case_results.append(CaseResult(
                             case=case,
                             status=CaseStatus.SKIPPED,
                             step_results=[],
                             duration=0.0,
                             skip_reason=(
-                                _SKIP_REASON_DEVICE_LOST if device_lost
+                                device_frozen_reason if device_frozen_reason
+                                else _SKIP_REASON_DEVICE_LOST if device_lost
                                 else _SKIP_REASON_RUN_STOPPED
                             ),
                         ))
@@ -4882,6 +5457,19 @@ class TestRunner:
                     else:
                         try:
                             case_result = self.run_case(case)
+                        except DeviceFrozenError as exc:
+                            # 归位后检测到卡死且恢复失败：当前用例与剩余用例都不执行，
+                            # 统一记 DEVICE_NOT_READY（插件按前缀归 platform_failure）。
+                            logger.error("设备卡死，停跑本套件剩余用例: %s", exc.skip_reason)
+                            device_frozen_reason = exc.skip_reason
+                            case_results.append(CaseResult(
+                                case=case,
+                                status=CaseStatus.SKIPPED,
+                                step_results=[],
+                                duration=0.0,
+                                skip_reason=device_frozen_reason,
+                            ))
+                            continue
                         except DeviceConnectionError as exc:
                             # 需求 12.1: ADB 设备断连 → 当前用例 ERROR
                             logger.error("ADB 设备断连: %s", exc)
@@ -4996,6 +5584,9 @@ class TestRunner:
             ),
             agent_telemetry=self.telemetry.to_dict() if self.telemetry else None,
         )
+        freeze_events = getattr(self, "_freeze_guard_events", None)
+        if freeze_events:
+            artifact.extra["freeze_guard"] = list(freeze_events)
         result = write_artifact(
             artifact, self.config.output_dir, syncer=self.artifact_syncer
         )

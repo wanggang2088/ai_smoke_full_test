@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -53,6 +54,13 @@ DEVICE_LOCKED = "DEVICE_LOCKED"        # Keyguard 锁定
 DEVICE_OOBE = "DEVICE_OOBE"            # 用户初始化未完成（device_provisioned / user_setup_complete）
 DEVICE_BLACK_SCREEN = "DEVICE_BLACK_SCREEN"  # 未亮屏 / 不可交互 / 截图诊断 True_Black_Screen
 DEVICE_NOT_HOME = "DEVICE_NOT_HOME"    # 前台窗口不是桌面（回桌面只读校验未通过）
+# 窗口/输入子系统卡死：无焦点窗口 + WM 仍持有 sleep token + 电源侧已 Awake（见 detect_frozen）。
+# 刻意**不**放进 _TOLERABLE_CLASSIFICATIONS：卡死设备上跑用例只会全部白跑，ALL 也不容忍它。
+DEVICE_FROZEN = "DEVICE_FROZEN"
+
+# 卡死判定命中后隔多久再读一次确认（秒）。窗口切换瞬间 mCurrentFocus 也可能短暂为 null，
+# 只读一次会把正常设备误判成卡死；卡死是持续态，隔一会儿再看仍成立才算。
+_FROZEN_CONFIRM_DELAY_SEC = 1.5
 
 # 常见桌面（Launcher）包名/窗口关键字，用于只读校验前台是否为桌面窗口。
 _HOME_HINTS = (
@@ -254,6 +262,27 @@ class DeviceReadinessChecker:
         foreground_window = _parse_foreground_window(window_dump)
         is_home = _is_home(foreground_activity) or _is_home(foreground_window)
 
+        # 卡死判定（LK7KDEVA17000029 实测）：mCurrentFocus=null 时 _parse_foreground_window
+        # 会回退到 mFocusedApp（launcher），于是卡死设备被判 DEVICE_READY、连跑两轮白跑 34 条。
+        # 回退本身保留（窗口切换瞬间焦点也会短暂为空），这里另用三条件识别卡死，
+        # 命中后隔 _FROZEN_CONFIRM_DELAY_SEC 再读一次，两次都成立才判 DEVICE_FROZEN。
+        frozen = detect_frozen(window_dump, power_dump, activity_dump)
+        if frozen["frozen"]:
+            time.sleep(_FROZEN_CONFIRM_DELAY_SEC)
+            window_again = self._safe(
+                "dumpsys_window_confirm",
+                lambda: self._adb(["shell", "dumpsys", "window"]),
+                raw,
+            )
+            power_again = self._safe(
+                "dumpsys_power_confirm",
+                lambda: self._adb(["shell", "dumpsys", "power"]),
+                raw,
+            )
+            frozen = detect_frozen(window_again, power_again, activity_dump)
+            frozen["confirmed"] = frozen["frozen"]
+        raw["frozen_signals"] = frozen
+
         # 截图黑屏诊断（可选）：仅在提供了 diagnostics + capture_png 时进行。
         screenshot_diagnosis: str | None = None
         if self._diag is not None and self._capture_png is not None:
@@ -277,7 +306,7 @@ class DeviceReadinessChecker:
         )
 
         # ---- 判定分类（只读快速失败，无恢复动作）----
-        # 顺序：Keyguard 锁定(15.5) → OOBE 未完成(15.6) → 黑屏(15.7) → 前台非桌面(15.8)。
+        # 顺序：Keyguard 锁定(15.5) → OOBE 未完成(15.6) → 卡死 → 黑屏(15.7) → 前台非桌面(15.8)。
         black = (
             screen_on is False
             or interactive is False
@@ -287,6 +316,8 @@ class DeviceReadinessChecker:
             result.classification = DEVICE_LOCKED
         elif _is_oobe(device_provisioned, user_setup_complete):
             result.classification = DEVICE_OOBE
+        elif frozen["frozen"]:
+            result.classification = DEVICE_FROZEN
         elif black:
             result.classification = DEVICE_BLACK_SCREEN
         elif is_home is False:
@@ -476,6 +507,51 @@ def _parse_foreground_window(window_dump: str) -> str | None:
         if m:
             return m.group(1).strip()
     return None
+
+
+_CURRENT_FOCUS_RE = re.compile(r"mCurrentFocus=(\S+)")
+_SLEEP_ENTRIES_RE = re.compile(r"mAllSleepTokens=\[([^\]]*)\]")
+_WAKEFULNESS_RE = re.compile(r"mWakefulness=([A-Za-z]+)")
+
+
+def detect_frozen(
+    window_dump: str, power_dump: str, activity_dump: str = ""
+) -> dict[str, Any]:
+    """判定窗口/输入子系统是否卡死（纯函数，只读解析 dumpsys 全量输出）。
+
+    实测特征（TECNO LK7k 044，LK7KDEVA17000029）：锁屏 10s 超时灭屏与归位的
+    WAKEUP + ``wm dismiss-keyguard`` 撞在同一秒，SystemUI 留下 ``AodShowing=true``，
+    WM 一直持有 ``"keyguard"`` sleep token。此时 ``input keyevent 82`` 卡到超时，
+    只有重启能恢复。三个条件**同时**成立才判卡死：
+
+      1. ``mCurrentFocus=null`` —— 无焦点窗口（**不**用 mFocusedApp 兜底）；
+      2. ``mAllSleepTokens=[...]`` 非空 —— WM 认为显示仍在睡眠；
+      3. ``mWakefulness=Awake`` —— 电源侧却已唤醒。
+
+    与健康状态的区别（X6878 实测）：锁屏中 token 非空但焦点是 NotificationShade；
+    灭屏中 token 非空但 ``mWakefulness=Asleep``；正常前台 token 为空。
+    窗口切换瞬间焦点可能短暂为 null，但 token 为空，不命中。
+
+    任一字段解析不到都按"不成立"处理：拿不到证据就不下卡死结论。
+    返回字段名刻意避开 ``token``（诊断产物按键名脱敏，含 token 的键会被替换掉）。
+    """
+    window_dump = window_dump or ""
+    m = _CURRENT_FOCUS_RE.search(window_dump)
+    focus = m.group(1) if m else None
+    m = _SLEEP_ENTRIES_RE.search(window_dump) or _SLEEP_ENTRIES_RE.search(activity_dump or "")
+    sleep_entries = m.group(1).strip() if m else None
+    m = _WAKEFULNESS_RE.search(power_dump or "")
+    wakefulness = m.group(1) if m else None
+
+    focus_null = focus is not None and focus.lower() == "null"
+    sleep_held = bool(sleep_entries)
+    awake = (wakefulness or "").lower() == "awake"
+    return {
+        "frozen": focus_null and sleep_held and awake,
+        "current_focus": focus,
+        "sleep_entries": sleep_entries,
+        "wakefulness": wakefulness,
+    }
 
 
 def _is_home(name: str | None) -> bool | None:

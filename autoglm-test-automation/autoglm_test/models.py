@@ -285,6 +285,9 @@ class CaseResult:
     duplicate_occurrence: int | None = None
     # Crash/ANR 证据（完整 dict，含片段）；未采集或开关关闭时为 None。
     crash_evidence: dict[str, Any] | None = None
+    # 用例级重试记录（每次重试一条）：retry_reason / 失败步索引 / 被放宽步骤与生效超时。
+    # step_results 仍只保留最后一次尝试；这里供事后核对"为什么重试、重试时给了多少预算"。
+    retry_records: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -340,6 +343,13 @@ class RunnerConfig:
     step_timeout_retries: int = 1               # 步骤超时后的额外重试次数（0=关闭）
     step_retry_backoff: float = 5.0             # 首次重试前等待秒数（指数退避基准）
     step_retry_backoff_cap: float = 30.0        # 单次退避上限
+    # 步骤级重试只治"卡在模型"：超时诊断里 Agent 已走 >= 该轮数（有进展、没收敛）时
+    # 不做步骤级重试，直接按超时失败交给用例级重试（实测 90 条超时 step_count 中位 13，
+    # 原地重跑同一步只是再耗满一次预算）。<=0 关闭该判断（恢复"超时一律步骤重试"）。
+    progressed_timeout_min_steps: int = 2
+    # 用例级重试且上一次失败是"有进展的步骤超时"时，只给超时的那一步临时放大预算的倍数
+    # （其它步骤、用例总超时不变；放大值不超过用例剩余预算、不低于原值）。1.0 = 不放宽。
+    progressed_timeout_retry_scale: float = 2.0
     # ---- 用例前归位（治「上一条用例残留界面」与「刷机开机后的引导弹窗」）----
     # 每条用例执行前先回桌面 + 清引导弹窗。放在框架层而非各用例 YAML 里，是为了
     # 覆盖存量用例（不用逐条改 cases.yaml），且前一条用例异常退出时它的 teardown
@@ -350,6 +360,15 @@ class RunnerConfig:
     # 点图标/am start 会回到旧子页面。环境变量 AUTOGLM_CASE_CLEAR_RECENTS 可覆盖（0 关闭）。
     # 仅在 case_home_reset 开启时生效（它是归位流程的一部分）。
     case_clear_recents: bool = True
+    # 归位后检测设备是否卡死（无焦点窗口 + sleep token 未释放 + 已 Awake），命中则抓现场、
+    # 先 sleep-wake（显式允许时再重启）恢复；恢复不了就把本套件剩余用例记 DEVICE_NOT_READY 并停跑。
+    # 环境变量 AUTOGLM_FREEZE_GUARD 可覆盖（0 关闭）。仅在 case_home_reset 开启时生效。
+    freeze_guard: bool = True
+    # 卡死恢复是否允许整机重启，**默认关闭**：只抓现场 + sleep-wake，仍卡死就直接停跑本套件。
+    # 显式 AUTOGLM_FREEZE_GUARD_REBOOT=1（或此处置 True）才重启。
+    # 原因：X6766 044 实测 `adb reboot` 后手机约 50s 进桌面，但 USB 数据链路 16 分钟未重新
+    # 枚举（拔插后立即恢复），挂测 PC 上无人值守时重启反而把设备彻底丢掉。
+    freeze_guard_reboot: bool = False
     # ---- Agent 执行旁路与失败现场证据（环境变量优先，每步/每用例读取）----
     # Agent 点击前做控件树校验（近失点空 / 点错目标时拦下并回灌提示）。AUTOGLM_AGENT_TAP_GUARD 覆盖。
     agent_tap_guard: bool = True

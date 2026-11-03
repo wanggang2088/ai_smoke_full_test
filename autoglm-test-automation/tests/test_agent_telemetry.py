@@ -56,3 +56,30 @@ class TestPhasesAndRounds:
         t = AgentTelemetry()
         t.record_step_count_change(before=2, after=3, round_index=1)
         assert t.step_count_changes[0] == {"before": 2, "after": 3, "round_index": 1}
+
+
+class TestInFlightModelRequest:
+    def test_begin_end_records_duration_and_phase(self):
+        t = AgentTelemetry()
+        rec = t.begin_model_request(round_index=3, host="h", start_ts=10.0)
+        assert rec["in_flight"] is True and t.last_phase() == PHASE_MODEL_REQUEST
+        t.end_model_request(rec, end_ts=12.5, ttfb=0.8)
+        assert rec["in_flight"] is False and rec["duration"] == 2.5 and rec["ttfb"] == 0.8
+        assert t.phases[-1]["phase"] == PHASE_MODEL_REQUEST and t.phases[-1]["round_index"] == 3
+
+    def test_timeout_event_shows_request_in_flight(self):
+        t = AgentTelemetry()
+        t.begin_model_request(round_index=1)
+        ev = t.record_timeout(blocking_phase=t.last_phase(), round_index=None, step_count=1,
+                              thread_alive_at_timeout=True, timeout_seconds=60)
+        assert ev["model_request_in_flight"] is True
+
+    def test_timeout_event_after_request_returned(self):
+        t = AgentTelemetry()
+        rec = t.begin_model_request(round_index=1, start_ts=1.0)
+        t.end_model_request(rec, end_ts=2.0, error_type="APITimeoutError")
+        ev = t.record_timeout(blocking_phase=t.last_phase(), round_index=None, step_count=1,
+                              thread_alive_at_timeout=True, timeout_seconds=60)
+        assert ev["model_request_in_flight"] is False
+        assert ev["last_model_request_duration"] == 1.0
+        assert t.last_model_error() == "APITimeoutError"

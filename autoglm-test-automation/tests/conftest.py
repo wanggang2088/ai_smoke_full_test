@@ -22,6 +22,26 @@ def pytest_configure(config):
         "markers",
         "real_crash_evidence: 保留 Crash/ANR 证据采集（不设 AUTOGLM_CRASH_EVIDENCE=0）",
     )
+    config.addinivalue_line(
+        "markers",
+        "real_freeze_guard: 保留归位后的设备卡死检测（不设 AUTOGLM_FREEZE_GUARD=0）",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _freeze_guard_default_off(request, monkeypatch):
+    """默认关闭归位后的设备卡死检测（AUTOGLM_FREEZE_GUARD=0）。
+
+    卡死检测在 run_case 归位后真调 adb（dumpsys window displays），存量 run_case /
+    run_suite 测试大多只桩掉了 _reset_to_home、没替换 _adb_run，开着就会碰真机 adb。
+    与 _crash_evidence_default_off 同一先例；要验检测本身的测试用
+    ``@pytest.mark.real_freeze_guard`` 退出。
+    """
+    if "real_freeze_guard" in request.keywords:
+        monkeypatch.delenv("AUTOGLM_FREEZE_GUARD", raising=False)
+        monkeypatch.delenv("AUTOGLM_FREEZE_GUARD_REBOOT", raising=False)
+    else:
+        monkeypatch.setenv("AUTOGLM_FREEZE_GUARD", "0")
 
 
 @pytest.fixture(autouse=True)

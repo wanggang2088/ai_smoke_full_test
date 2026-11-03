@@ -137,6 +137,8 @@ class TestReporter:
             # Crash/ANR 证据摘要：恒定输出（未采集/开关关闭为 null）；≤768B、不含日志片段，
             # artifact 为相对 report.json 所在目录的正斜杠路径（完整证据在该产物文件里）。
             "crash_evidence": TestReporter._crash_evidence_summary(case_result),
+            # 用例级重试记录：恒定输出（无重试为空列表）。step_results 口径不变（只留最后一次）。
+            "retry_records": list(getattr(case_result, "retry_records", None) or []),
         }
 
     @staticmethod

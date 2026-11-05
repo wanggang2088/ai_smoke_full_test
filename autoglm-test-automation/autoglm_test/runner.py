@@ -72,6 +72,14 @@ from autoglm_test.spd_feature import (
 logger = logging.getLogger(__name__)
 
 
+class _ScreenshotUnavailableError(Exception):
+    """视觉兜底后截图与重拍都失败：没有新图可判，步骤应判 ERROR 而不是拿旧图判定。"""
+
+    def __init__(self, message: str, shots: list[str]):
+        super().__init__(message)
+        self.shots = shots
+
+
 # ---------------------------------------------------------------------------
 # 非交互回调（传给 PhoneAgent，替掉 phone_agent 默认的 input() 阻塞）
 #
@@ -1358,10 +1366,16 @@ class TestRunner:
                 error_message = "操作步数超限"
 
             # 4. 执行后截图
+            # after_shot_error 非 None = 本步执行后截图没拿到；视觉断言据此拒用旧图。
+            after_shot_error: Exception | None = None
             if step.screenshot_after and self.screenshot_manager:
                 try:
                     self._last_recovery_shot = None
-                    shot = self.screenshot_manager.capture(f"after_{step.action[:20]}")
+                    try:
+                        shot = self.screenshot_manager.capture(f"after_{step.action[:20]}")
+                    except Exception as exc:
+                        after_shot_error = exc
+                        raise
                     screenshots.append(shot.path)
                     # 需求 16：对执行后截图做质量诊断（黑屏/链路异常/连续相同帧）。
                     #
@@ -1446,6 +1460,30 @@ class TestRunner:
                 and contract.assertion_type == "visual"
                 and self.assertion_checker
             ):
+                # 执行后截图没拿到时，get_latest() 是上一步 / setup 的旧图，裁判会对着
+                # 旧画面高置信度判否 → business_failed 假拦门禁（run 5c35d12e 实测）。
+                # 先重拍一次；仍失败就判 ERROR（归 platform_failure），不拿旧图判定。
+                if after_shot_error is not None:
+                    try:
+                        shot = self.screenshot_manager.capture(  # type: ignore[union-attr]
+                            f"after_retry_{step.action[:20]}"
+                        )
+                        screenshots.append(shot.path)
+                        after_shot_error = None
+                    except Exception as exc:  # noqa: BLE001
+                        status = StepStatus.ERROR
+                        error_message = (
+                            f"执行后截图失败，无法进行视觉断言: {after_shot_error}"
+                            f"（重拍仍失败: {exc}）"
+                        )
+                        logger.warning("%s", error_message)
+            # 5.1 视觉断言判定（重拍失败已判 ERROR，此处不再进入）
+            if (
+                step.assertion
+                and status == StepStatus.PASSED
+                and contract.assertion_type == "visual"
+                and self.assertion_checker
+            ):
                 latest = (
                     self.screenshot_manager.get_latest()
                     if self.screenshot_manager
@@ -1512,11 +1550,18 @@ class TestRunner:
                             fallback_used = True
                     except StepTimeoutError:
                         logger.warning("视觉兜底执行超时，保持坐标点击的失败结论: %s", step.action[:40])
+                    except _ScreenshotUnavailableError as exc:
+                        screenshots.extend(exc.shots)
+                        status = StepStatus.ERROR
+                        error_message = str(exc)
+                        fallback_used = True
+                        logger.warning("%s", error_message)
 
             # 5.6 弹窗遮挡复检：视觉断言判否 → 先看是不是被模态弹窗盖住了，
             #     清掉了就重新截图重判一次；没清掉则保持原结论、不产生额外 AI 调用。
             if (
                 step.assertion
+                and status != StepStatus.ERROR
                 and contract.assertion_type == "visual"
                 and self.assertion_checker
                 and assert_result is not None
@@ -1889,7 +1934,9 @@ class TestRunner:
                 shot = self.screenshot_manager.capture(f"precheck_{step.action[:20]}")
                 shot_path = shot.path
             except Exception as exc:
-                logger.warning("幂等前置截图失败: %s", exc)
+                # 没拿到新图时 latest 是旧画面，拿它判"已达成"会误跳过真实操作。
+                logger.warning("幂等前置截图失败，按未达成处理、正常执行 action: %s", exc)
+                return None, None
 
         latest = (
             self.screenshot_manager.get_latest() if self.screenshot_manager else None
@@ -2283,16 +2330,31 @@ class TestRunner:
             self._run_agent_with_timeout(prompt, step.timeout)
 
         # 2) 兜底后截图
+        shot_error: Exception | None = None
         if step.screenshot_after and self.screenshot_manager:
             try:
                 shot = self.screenshot_manager.capture(f"fallback_{step.action[:20]}")
                 shots.append(shot.path)
             except Exception as exc:
                 logger.warning("视觉兜底后截图失败: %s", exc)
+                shot_error = exc
 
         # 3) 复检断言（命令断言仍用命令复检，不能改用视觉——判据本来就不是画面）
         if cmd_assertion.is_cmd_assertion(step.assertion):
             return self._run_cmd_assertion(step), shots
+        # 兜底动作后没拿到新图，latest 是兜底前的画面，不能拿它判定：重拍一次，
+        # 仍失败则抛出，由 _execute_step 判 ERROR（platform_failure），不判 FAILED。
+        if shot_error is not None:
+            try:
+                shot = self.screenshot_manager.capture(  # type: ignore[union-attr]
+                    f"fallback_retry_{step.action[:20]}"
+                )
+                shots.append(shot.path)
+            except Exception as exc:  # noqa: BLE001
+                raise _ScreenshotUnavailableError(
+                    f"执行后截图失败，无法进行视觉断言: {shot_error}（重拍仍失败: {exc}）",
+                    shots,
+                ) from exc
         latest = (
             self.screenshot_manager.get_latest() if self.screenshot_manager else None
         )

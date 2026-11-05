@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 import os
 import re
 import subprocess
@@ -16,6 +17,7 @@ from pathlib import Path
 from autoglm_test.exceptions import DeviceConnectionError
 from autoglm_test.models import Screenshot
 
+logger = logging.getLogger(__name__)
 
 class ScreenshotManager:
     """测试截图管理器，负责通过 ADB 捕获和组织截图存储。"""
@@ -126,10 +128,10 @@ class ScreenshotManager:
         流程：adb shell screencap -p <remote_path>（默认 /sdcard/screenshot_tmp.png）
               adb pull <remote_path> <temp_path>  (短路径避免 260 字符限制)
               move temp_path → local_path
-              adb shell rm <remote_path>
+              adb shell rm <remote_path>  (尽力而为，失败只告警)
 
         Raises:
-            DeviceConnectionError: ADB 命令执行失败时抛出。
+            DeviceConnectionError: screencap / pull 失败或超时时抛出。
         """
         import shutil
         import tempfile
@@ -158,12 +160,6 @@ class ScreenshotManager:
             # 3. 移动到最终目标路径（Python 支持长路径）
             Path(local_path).parent.mkdir(parents=True, exist_ok=True)
             shutil.move(temp_path, local_path)
-            # 4. 清理设备临时文件
-            subprocess.run(
-                [*prefix, "shell", "rm", remote_path],
-                capture_output=True,
-                timeout=10,
-            )
         except subprocess.CalledProcessError as e:
             # 清理临时文件
             try:
@@ -187,6 +183,19 @@ class ScreenshotManager:
             raise DeviceConnectionError(
                 "未找到 adb 命令，请确认 ADB 已安装并在 PATH 中"
             ) from e
+
+        # 4. 清理设备临时文件：尽力而为，失败只告警。
+        #    截图此时已落盘，rm 超时不能让它作废 —— 实测 run 5c35d12e：设备 adb 很慢，
+        #    rm 超时被转成 DeviceConnectionError，capture 不更新 latest，视觉断言拿
+        #    上一步的旧图（桌面）判否 → business_failed 假拦门禁。
+        try:
+            subprocess.run(
+                [*prefix, "shell", "rm", remote_path],
+                capture_output=True,
+                timeout=10,
+            )
+        except (subprocess.TimeoutExpired, OSError) as e:
+            logger.warning("清理设备临时截图失败（已忽略，截图有效）: %s", e)
 
 
 def _sanitize_label(label: str) -> str:

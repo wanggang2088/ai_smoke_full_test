@@ -3973,6 +3973,177 @@ class TestCaseHomeReset:
         runner._dismiss_popups = _boom
         runner._reset_to_home()      # 不抛异常
 
+    # ---- 超小模式残留复位（system display_density_mode=2 → Settings「显示大小→标准模式」）----
+    # 真机实测：超小模式不改 wm density，wm density reset 无效；故这里验的是按文字点界面的路径。
+    @staticmethod
+    def _xml(*nodes):
+        """nodes: (text, x1, y1, x2, y2)。"""
+        body = "".join(
+            f'<node index="0" text="{t}" resource-id="" class="android.widget.TextView" '
+            f'content-desc="" clickable="false" bounds="[{a},{b}][{c},{d}]" />'
+            for t, a, b, c, d in nodes
+        )
+        return f'<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0">{body}</hierarchy>'
+
+    @classmethod
+    def _display_runner(cls, monkeypatch, *, mode="2", labels="zh", scroll_needed=True,
+                        standard_works=True, trap_summary=False):
+        """模拟设备：页面 top →(上滑)→ display →(点显示大小)→ size →(点标准模式)→ 标记=1。"""
+        import autoglm_test.runner as runner_module
+        monkeypatch.setattr(runner_module.time, "sleep", lambda s: None)
+        runner = _make_runner(max_retries=0)
+        zh = labels == "zh"
+        size_text = "显示大小" if zh else "Display Size"
+        std_text = "标准模式" if zh else "Standard Mode"
+        state = {"mode": mode, "page": "top" if scroll_needed else "display"}
+        seen: list = []
+        taps: list = []
+
+        def _page_xml():
+            if state["page"] == "top":
+                return cls._xml(("定时切换主题", 100, 1300, 700, 1340))
+            if state["page"] == "display":
+                return cls._xml(("屏幕偏好", 100, 120, 300, 170), (size_text, 100, 1290, 600, 1330))
+            nodes = []
+            if trap_summary:   # 摘要文案里含"标准模式"，位置在前，不能被误点
+                nodes.append(("标准模式下，在屏幕上四指捏合即可快速开启超小模式。", 100, 2000, 1100, 2040))
+            nodes += [(std_text, 100, 500, 400, 560), ("超小模式", 100, 1560, 400, 1620)]
+            return cls._xml(*nodes)
+
+        def _adb(args, t, a):
+            args = list(args)
+            seen.append(" ".join(str(x) for x in args))
+            if args[:4] == ["shell", "settings", "get", "system"]:
+                return state["mode"] if state["mode"] else "null"
+            if args[:4] == ["shell", "settings", "put", "system"]:
+                state["mode"] = args[5]
+                return ""
+            joined = " ".join(str(x) for x in args)
+            if "uiautomator dump" in joined:
+                return _page_xml()
+            if args[:3] == ["shell", "input", "swipe"]:
+                if state["page"] == "top":
+                    state["page"] = "display"
+                return ""
+            if args[:3] == ["shell", "input", "tap"]:
+                x, y = int(args[3]), int(args[4])
+                taps.append((x, y))
+                if state["page"] == "display" and (x, y) == (350, 1310):
+                    state["page"] = "size"
+                elif state["page"] == "size" and (x, y) == (250, 530) and standard_works:
+                    state["mode"] = "1"
+                return ""
+            return ""
+
+        runner._adb_run = _adb
+        runner._dismiss_popups = lambda t, a: seen.append("dismiss")
+        runner._test_state = state
+        return runner, seen, taps
+
+    def test_display_mode_not_mini_does_nothing(self, monkeypatch):
+        for mode in ("", "1"):
+            runner, seen, taps = self._display_runner(monkeypatch, mode=mode)
+            assert runner._ensure_standard_display() is False
+            assert taps == []
+            assert not any("DISPLAY_SETTINGS" in s for s in seen)
+
+    def test_display_mode_mini_is_restored_via_settings(self, monkeypatch):
+        runner, seen, taps = self._display_runner(monkeypatch)
+        assert runner._ensure_standard_display() is True
+        # 先点「显示大小」(350,1310)，再点「标准模式」(250,530)；入口一开始不在屏上，需要先上滑
+        assert taps == [(350, 1310), (250, 530)]
+        assert any(s.startswith("shell input swipe") for s in seen)
+        assert runner._test_state["mode"] == "1"
+        # 收尾：不把设置页带给下一条用例
+        assert any("force-stop com.android.settings" in s for s in seen[-3:])
+
+    def test_display_restore_supports_english_labels(self, monkeypatch):
+        runner, seen, taps = self._display_runner(monkeypatch, labels="en")
+        assert runner._ensure_standard_display() is True
+        assert taps == [(350, 1310), (250, 530)]
+
+    def test_display_restore_matches_whole_label_only(self, monkeypatch):
+        """摘要里的"标准模式下，……"含关键词但不是入口，必须点标题本身。"""
+        runner, seen, taps = self._display_runner(monkeypatch, trap_summary=True, scroll_needed=False)
+        assert runner._ensure_standard_display() is True
+        assert (600, 2020) not in taps
+        assert taps[-1] == (250, 530)
+
+    def test_display_restore_failure_without_reboot_warns_only(self, monkeypatch):
+        monkeypatch.delenv("AUTOGLM_CASE_DISPLAY_RESET_REBOOT", raising=False)
+        runner, seen, taps = self._display_runner(monkeypatch, standard_works=False)
+        runner._reboot_and_wait = lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该重启"))
+        assert runner._ensure_standard_display() is False
+        assert not any("settings put" in s for s in seen)
+
+    def test_display_restore_failure_with_reboot_enabled(self, monkeypatch):
+        """界面路径失败 + 允许重启：标记置 1，整机重启，重启后标记已是标准即成功。"""
+        monkeypatch.delenv("AUTOGLM_CASE_DISPLAY_RESET_REBOOT", raising=False)
+        runner, seen, taps = self._display_runner(monkeypatch, standard_works=False)
+        runner.config.case_display_reset_reboot = True
+        calls: list = []
+        runner._reboot_and_wait = lambda *a, **k: calls.append("reboot")
+        runner._wake_and_unlock = lambda *a, **k: calls.append("unlock")
+        assert runner._ensure_standard_display() is True
+        assert "shell settings put system display_density_mode 1" in seen
+        assert calls == ["reboot", "unlock"]
+
+    def test_display_restore_reboot_enabled_by_env(self, monkeypatch):
+        monkeypatch.setenv("AUTOGLM_CASE_DISPLAY_RESET_REBOOT", "1")
+        runner, seen, taps = self._display_runner(monkeypatch, standard_works=False)
+        calls: list = []
+        runner._reboot_and_wait = lambda *a, **k: calls.append("reboot")
+        runner._wake_and_unlock = lambda *a, **k: None
+        runner._ensure_standard_display()
+        assert calls == ["reboot"]
+
+    def test_parse_text_nodes_tolerates_garbage(self):
+        assert TestRunner._parse_text_nodes("") == []
+        assert TestRunner._parse_text_nodes("ERROR: could not get idle state") == []
+        assert TestRunner._parse_text_nodes("<hierarchy><node text='x' bounds='[0,0][0,0]'/></hierarchy>") == []
+
+    def test_reset_display_adb_directive(self, monkeypatch):
+        import autoglm_test.runner as runner_module
+        monkeypatch.setattr(runner_module.time, "sleep", lambda s: None)
+        runner = _make_runner(max_retries=0)
+        called = {"n": 0}
+        runner._ensure_standard_display = lambda timeout=15: called.__setitem__("n", called["n"] + 1)
+        runner._run_adb_shortcut("@adb:reset_display", 10)
+        assert called["n"] == 1
+
+    def test_reset_to_home_restores_display_before_home(self, monkeypatch):
+        monkeypatch.delenv("AUTOGLM_CASE_DISPLAY_RESET", raising=False)
+        runner, seen, taps = self._display_runner(monkeypatch)
+        runner._reset_to_home()
+        assert taps[:2] == [(350, 1310), (250, 530)]
+        first_tap = next(i for i, s in enumerate(seen) if s.startswith("shell input tap"))
+        home_at = next(i for i, s in enumerate(seen) if "KEYCODE_HOME" in s)
+        assert first_tap < home_at
+
+    def test_reset_to_home_display_failure_is_swallowed(self, monkeypatch):
+        """复位超小模式抛异常不能拖垮归位：后面的 home / 清弹窗照做。"""
+        monkeypatch.delenv("AUTOGLM_CASE_DISPLAY_RESET", raising=False)
+        runner, seen, taps = self._display_runner(monkeypatch, mode="")
+        runner._ensure_standard_display = lambda timeout=15: (_ for _ in ()).throw(RuntimeError("boom"))
+        runner._reset_to_home()
+        assert any("KEYCODE_HOME" in s for s in seen)
+        assert "dismiss" in seen
+
+    def test_display_reset_switched_off_by_config(self, monkeypatch):
+        monkeypatch.delenv("AUTOGLM_CASE_DISPLAY_RESET", raising=False)
+        runner, seen, taps = self._display_runner(monkeypatch)
+        runner.config.case_display_reset = False
+        runner._reset_to_home()
+        assert taps == []
+        assert not any("display_density_mode" in s for s in seen)
+
+    def test_display_reset_switched_off_by_env(self, monkeypatch):
+        monkeypatch.setenv("AUTOGLM_CASE_DISPLAY_RESET", "0")
+        runner, seen, taps = self._display_runner(monkeypatch)
+        runner._reset_to_home()
+        assert taps == []
+        assert not any("display_density_mode" in s for s in seen)
+
     def test_run_case_invokes_reset(self, monkeypatch):
         import autoglm_test.runner as runner_module
         monkeypatch.setattr(runner_module.time, "sleep", lambda s: None)

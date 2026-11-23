@@ -24,7 +24,7 @@ git -C D:\aismoke pull --ff-only
 目标是在插件已经识别到这些问题时，把状态汇总到：
 
 ```text
-\\10.209.202.200\nas1\rt_resources\fangzhou\pc_status\pc_without_git.json
+\\10.150.152.36\fangzhou\pc_status\pc_without_git.json
 ```
 
 本次不改变现有框架更新和冒烟执行的主流程：上报失败只告警，不能阻断冒烟。
@@ -61,7 +61,7 @@ git -C D:\aismoke pull --ff-only
 所有 Agent PC 共同写入一个文件：
 
 ```text
-\\10.209.202.200\nas1\rt_resources\fangzhou\pc_status\pc_without_git.json
+\\10.150.152.36\fangzhou\pc_status\pc_without_git.json
 ```
 
 文件不存在时由第一个成功上报的 Agent 创建。不同 PC 的 IP 在 `ips` 中去重；问题信息在 `issues` 中按 IP 关联。
@@ -334,7 +334,7 @@ AUTOGLM_API_KEY=[REDACTED]
 使用 NAS 目录内的独立锁文件，例如：
 
 ```text
-\\10.209.202.200\nas1\rt_resources\fangzhou\pc_status\pc_without_git.json.lock
+\\10.150.152.36\fangzhou\pc_status\pc_without_git.json.lock
 ```
 
 锁通过 Windows 原子创建实现（`O_CREAT | O_EXCL`）：
@@ -369,7 +369,7 @@ AUTOGLM_API_KEY=[REDACTED]
 默认 NAS 路径固定为：
 
 ```text
-\\10.209.202.200\nas1\rt_resources\fangzhou\pc_status\pc_without_git.json
+\\10.150.152.36\fangzhou\pc_status\pc_without_git.json
 ```
 
 为便于单测和本地 dry-run，建议支持一个可选环境变量覆盖，例如：

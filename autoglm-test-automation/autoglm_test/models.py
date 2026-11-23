@@ -360,6 +360,16 @@ class RunnerConfig:
     # 点图标/am start 会回到旧子页面。环境变量 AUTOGLM_CASE_CLEAR_RECENTS 可覆盖（0 关闭）。
     # 仅在 case_home_reset 开启时生效（它是归位流程的一部分）。
     case_clear_recents: bool = True
+    # 归位时检查超小模式残留：`system display_density_mode=2` 就经 Settings「显示大小→标准模式」切回。
+    # 超小模式用例中途失败或 teardown 点歪，会把设备留在超小模式（sw>600dp 被按大屏处理，
+    # Settings 变双栏、back 退回桌面），后续用例整批假失败，且标记持久化、下一轮 run 仍中招。
+    # 注意：超小模式不改 wm density，`wm density reset` 复位不了（真机实测）。
+    # 环境变量 AUTOGLM_CASE_DISPLAY_RESET 可覆盖（0 关闭）。仅在 case_home_reset 开启时生效。
+    case_display_reset: bool = True
+    # 界面路径切不回标准模式时，是否「标记置 1 + 整机重启」兜底（约 45s）。**默认关闭**，
+    # 理由同 freeze_guard_reboot：无人值守机器重启有丢 USB 链路的风险。
+    # 环境变量 AUTOGLM_CASE_DISPLAY_RESET_REBOOT=1 可开启。
+    case_display_reset_reboot: bool = False
     # 归位后检测设备是否卡死（无焦点窗口 + sleep token 未释放 + 已 Awake），命中则抓现场、
     # 先 sleep-wake（显式允许时再重启）恢复；恢复不了就把本套件剩余用例记 DEVICE_NOT_READY 并停跑。
     # 环境变量 AUTOGLM_FREEZE_GUARD 可覆盖（0 关闭）。仅在 case_home_reset 开启时生效。

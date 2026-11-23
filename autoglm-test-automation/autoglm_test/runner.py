@@ -844,6 +844,26 @@ def _note_judge_is_agent_model_once() -> None:
 #   mCurrentFocus=Window{56df3a4 u0 com.transsion.launcher3/com.android...QuickstepLauncher}
 _FOCUS_PACKAGE_RE = re.compile(r"mCurrentFocus=Window\{[^}]*?\s([A-Za-z][\w.]*)/")
 
+# 超小模式（Mini Mode）残留检测与复位。
+#
+# 真机实测（Infinix X6878，20261123）：超小模式**不改显示密度**——`wm density` 在标准/超小
+# 下输出完全一致（Physical 480、无 Override）；它只在 Settings 里把
+# `system display_density_mode` 置 2，并让白名单应用按 240dpi / sw805dp 起（Settings 变双栏）。
+# 因此 `wm density reset` 复位不了。该键只是持久化标记：运行中改它不会触发系统重算，
+# 只有 Settings「显示大小」页的切换（TranWindowManager.switchMode）或「标记=1 + 重启」能让模式真正恢复。
+_DISPLAY_MODE_NAMESPACE = "system"
+_DISPLAY_MODE_KEY = "display_density_mode"
+_DISPLAY_MODE_MINI = "2"
+_DISPLAY_MODE_STANDARD = "1"
+# 页面文案只有中英文（用户确认不会出现其它语言）；按整句相等匹配，避免「标准模式下，……」
+# 这类摘要文案里含"标准模式"被误点。
+_DISPLAY_SIZE_LABELS = ("display size", "显示大小")
+_STANDARD_MODE_LABELS = ("standard mode", "标准模式")
+_DISPLAY_RESET_DUMP_REMOTE = "/sdcard/_display_reset_dump.xml"
+# 找"显示大小"/"标准模式"入口的最多轮数（每轮：dump → 命中就点，否则上滑一屏）
+_DISPLAY_RESET_MAX_ROUNDS = 5
+_ADB_RESET_DISPLAY_KEYS = {"reset_display", "reset_display_mode", "reset_mini_mode"}
+
 
 def _is_keep_alive_package(package: str) -> bool:
     """归位时不能杀的包（桌面/SystemUI/输入法），见 _HOME_RESET_KEEP_ALIVE_HINTS。"""
@@ -2376,6 +2396,7 @@ class TestRunner:
           - 桌面编辑模式: @adb:edit_mode
           - 手势导航上滑回桌面: @adb:swipe_up_home
           - 清引导弹窗: @adb:dismiss_popups
+          - 超小模式复位: @adb:reset_display（标记=超小才动，切回标准模式）
           - 文本输入(往已聚焦的输入框打字): @adb:text <内容>
           - 冷启动应用(force-stop + 启动 + 焦点校验): @adb:launch <package> / @adb:launch action=<intent.action>
           - 文件传输: @adb:push <local_path> <remote_path> / @adb:pull <remote_path> <local_path>
@@ -2434,6 +2455,11 @@ class TestRunner:
         # 4.5) 清引导弹窗类：@adb:dismiss_popups（刷机开机后的首次使用教程弹窗）
         if raw_key in _ADB_DISMISS_POPUP_KEYS:
             self._dismiss_popups(adb_timeout, action)
+            return 0
+
+        # 4.55) 超小模式复位类：@adb:reset_display（设备停在超小模式时切回标准模式，否则无操作）
+        if raw_key in _ADB_RESET_DISPLAY_KEYS:
+            self._ensure_standard_display(adb_timeout)
             return 0
 
         # 4.6) 手势导航上滑回桌面类：@adb:swipe_up_home
@@ -3251,6 +3277,17 @@ class TestRunner:
         except Exception as exc:  # noqa: BLE001
             logger.warning("用例前归位（收起通知栏）失败: %s", exc)
 
+        # 复位被改动的显示密度（超小模式残留）。放在 force-stop 之前：density 变化会让
+        # 前台应用重建，复位后再清前台/后台才不会留下被重建的新进程。
+        if _env_bool(
+            "AUTOGLM_CASE_DISPLAY_RESET",
+            bool(getattr(self.config, "case_display_reset", True)),
+        ):
+            try:
+                self._ensure_standard_display(timeout)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("用例前归位（复位显示密度）失败: %s", exc)
+
         # 清掉前台残留应用：@adb:home 按不掉全屏游戏/immersive 应用，
         # 必须 force-stop（见 _HOME_RESET_KEEP_ALIVE_HINTS 的背景说明）。
         # 放在 home **之前**：先把占前台的 app 杀掉，再按 home 才能真正落到桌面。
@@ -3286,6 +3323,161 @@ class TestRunner:
             self._dismiss_popups(timeout, "@adb:dismiss_popups(用例前归位)")
         except Exception as exc:  # noqa: BLE001
             logger.warning("用例前归位（清弹窗）失败: %s", exc)
+
+    def _read_display_mode(self, timeout: int = 15) -> str:
+        """读 `system display_density_mode`：超小模式为 "2"；标准模式为 "1" 或键不存在（返回 ""）。
+
+        读不到 / 输出异常一律按 ""（不是超小）处理 —— 拿不到结论就不下结论，不去乱点界面。
+        """
+        out = self._adb_run(
+            ["shell", "settings", "get", _DISPLAY_MODE_NAMESPACE, _DISPLAY_MODE_KEY],
+            timeout, "@adb:read_display_mode(用例前归位)",
+        )
+        value = (out or "").strip().splitlines()
+        value = value[0].strip() if value else ""
+        return "" if value.lower() == "null" else value
+
+    def _ensure_standard_display(self, timeout: int = 15) -> bool:
+        """设备停在超小模式时切回标准模式，返回是否做了复位。
+
+        为什么放在框架层：超小模式用例（SF-202608-839657-01）第二次进显示设置页时点歪
+        （"Display Size" 落到 "Screen Resolution"），它自己的 teardown 又依赖同一套界面，
+        设备于是留在超小模式。后果（20261120 实测 CO9MDAYA17000002 / 04）：sw 超过 600dp
+        被系统按大屏处理，Settings 变左右双栏、`@adb:back` 直接退回桌面，Messages 起成两栏，
+        后续用例整批假失败；该用例的重试也从污染状态起步。标记持久化，下一轮 run 仍会中招。
+
+        复位手段（真机逐项验证过，见上面 `_DISPLAY_MODE_*` 的背景说明）：
+          1. 主路径：uiautomator 按**文字**定位「显示大小 → 标准模式」并点击（确定性代码，
+             不经 AI，也不依赖坐标 —— 超小模式下 Settings 是双栏，坐标和标准模式差很多）。
+             成功的判据是标记不再是 2。约 10 秒。
+          2. 兜底（默认关）：界面路径失败时 `settings put` 标记=1 后整机重启（约 45 秒）。
+             默认关闭，理由同 freeze_guard_reboot：无人值守机器上重启有丢 USB 链路的风险。
+             开关 `RunnerConfig.case_display_reset_reboot` / 环境变量
+             `AUTOGLM_CASE_DISPLAY_RESET_REBOOT=1`。
+          `wm density reset`、`settings put` 单独改标记、切深浅色、wm density 抖动
+          都实测过**无效**（应用配置仍是 240dpi），不要再用。
+
+        所有失败都吞掉只告警：复位是尽力而为，不该因它让用例判错。
+        """
+        if self._read_display_mode(timeout) != _DISPLAY_MODE_MINI:
+            return False
+
+        logger.warning(
+            "用例前归位：检测到设备停在超小模式（%s=%s），尝试切回标准模式",
+            _DISPLAY_MODE_KEY, _DISPLAY_MODE_MINI,
+        )
+        try:
+            self._restore_standard_display_via_settings(timeout)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("经 Settings 切回标准模式失败: %s", exc)
+        if self._read_display_mode(timeout) != _DISPLAY_MODE_MINI:
+            logger.info("已切回标准模式")
+            return True
+
+        if _env_bool(
+            "AUTOGLM_CASE_DISPLAY_RESET_REBOOT",
+            bool(getattr(self.config, "case_display_reset_reboot", False)),
+        ):
+            logger.warning("界面路径未能切回标准模式，标记置 1 后整机重启兜底")
+            self._adb_run(
+                ["shell", "settings", "put", _DISPLAY_MODE_NAMESPACE,
+                 _DISPLAY_MODE_KEY, _DISPLAY_MODE_STANDARD],
+                timeout, "@adb:reset_display(兜底:写标记)",
+            )
+            self._reboot_and_wait(timeout, max(180, timeout), "@adb:reset_display(兜底:重启)")
+            self._wake_and_unlock(timeout)
+            return self._read_display_mode(timeout) != _DISPLAY_MODE_MINI
+
+        logger.warning(
+            "仍停在超小模式：后续用例可能整批假失败。"
+            "可开 AUTOGLM_CASE_DISPLAY_RESET_REBOOT=1 允许重启兜底，或人工切回标准模式",
+        )
+        return False
+
+    def _restore_standard_display_via_settings(self, timeout: int = 15) -> None:
+        """打开显示设置页，按文字点「显示大小」再点「标准模式」；关超小一般无确认弹窗。"""
+        self._adb_run(
+            ["shell", "am force-stop com.android.settings; "
+                      "am start -W -a android.settings.DISPLAY_SETTINGS >/dev/null; true"],
+            timeout, "@adb:reset_display(打开显示设置)",
+        )
+        time.sleep(2.0)
+        for round_no in range(_DISPLAY_RESET_MAX_ROUNDS):
+            nodes = self._dump_text_nodes(timeout, "@adb:reset_display(读界面)")
+            standard = self._find_node_by_label(nodes, _STANDARD_MODE_LABELS)
+            if standard is not None:
+                self._adb_run(
+                    ["shell", "input", "tap", str(standard[0]), str(standard[1])],
+                    timeout, "@adb:reset_display(点标准模式)",
+                )
+                time.sleep(3.0)  # 等 switchMode 生效 + 标记落盘
+                break
+            entry = self._find_node_by_label(nodes, _DISPLAY_SIZE_LABELS)
+            if entry is not None:
+                self._adb_run(
+                    ["shell", "input", "tap", str(entry[0]), str(entry[1])],
+                    timeout, "@adb:reset_display(点显示大小)",
+                )
+                time.sleep(2.0)
+                continue
+            # 入口还没滚出来：上滑一屏。x 取 600 而不是右侧 —— 右侧有侧边手柄会吃掉手势。
+            self._adb_run(
+                ["shell", "input", "swipe", "600", "2300", "600", "700", "350"],
+                timeout, "@adb:reset_display(上滑找入口)",
+            )
+            time.sleep(1.0)
+        # 不把设置页带给下一条用例
+        self._adb_run(
+            ["shell", "am force-stop com.android.settings; true"],
+            timeout, "@adb:reset_display(收尾)",
+        )
+
+    def _dump_text_nodes(self, timeout: int, action: str) -> list[tuple[str, tuple[int, int, int, int]]]:
+        """uiautomator dump，返回所有带文字控件的 (文案, bounds)。dump/解析失败返回空列表。"""
+        try:
+            xml = self._adb_run(
+                [
+                    "shell",
+                    f"uiautomator dump {_DISPLAY_RESET_DUMP_REMOTE} >/dev/null 2>&1; "
+                    f"cat {_DISPLAY_RESET_DUMP_REMOTE}; rm -f {_DISPLAY_RESET_DUMP_REMOTE}",
+                ],
+                timeout, action,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("uiautomator dump 失败: %s", exc)
+            return []
+        return self._parse_text_nodes(xml or "")
+
+    @staticmethod
+    def _parse_text_nodes(xml: str) -> list[tuple[str, tuple[int, int, int, int]]]:
+        """解析 uiautomator dump，取所有 text / content-desc 非空且 bounds 合法的控件。"""
+        import xml.etree.ElementTree as ET
+
+        begin = xml.find("<")
+        if begin < 0:
+            return []
+        try:
+            root = ET.fromstring(xml[begin:])
+        except ET.ParseError:
+            return []
+        nodes: list[tuple[str, tuple[int, int, int, int]]] = []
+        for node in root.iter("node"):
+            label = (node.get("text") or node.get("content-desc") or "").strip()
+            bounds = re.findall(r"\d+", node.get("bounds") or "")
+            if label and len(bounds) == 4:
+                x1, y1, x2, y2 = (int(v) for v in bounds)
+                if x2 > x1 and y2 > y1:
+                    nodes.append((label, (x1, y1, x2, y2)))
+        return nodes
+
+    @staticmethod
+    def _find_node_by_label(nodes, labels: tuple[str, ...]) -> tuple[int, int] | None:
+        """按整句相等（忽略大小写）找第一个命中的控件，返回中心点；没有返回 None。"""
+        wanted = {w.casefold() for w in labels}
+        for label, (x1, y1, x2, y2) in nodes:
+            if label.casefold() in wanted:
+                return (x1 + x2) // 2, (y1 + y2) // 2
+        return None
 
     def _collapse_status_bar(self, timeout: int = 15) -> None:
         """收起通知栏 / 快捷设置面板。幂等，未展开时无副作用。

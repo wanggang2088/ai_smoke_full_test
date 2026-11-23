@@ -124,7 +124,7 @@ setup:
 | 规则 | 说明 |
 |------|------|
 | id唯一性 | 同一`smoke/cases.yaml`中不得重复 |
-| id格式 | 符合 `SF-YYYYMM-XXXXXX-NN` 正则 |
+| id格式 | 符合 `SF-YYYYMM-XXXXXX[-NN]`（正则 `^SF-\d{6}-\d{6}(-\d{2})?$`）。`-NN` 可选（2026-11-11 定）：一个特性只对应一条用例时 id 直接用特性树编码（如 `SF-202508-000085`），同一特性下有多条用例时才加 `-NN` 区分 |
 | level与priority映射 | P0→L1、P1→L1、P2→L2 |
 | steps非空 | 至少包含1个step |
 | action非空 | 每个step的action不能为空字符串 |
